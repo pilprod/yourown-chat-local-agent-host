@@ -42,6 +42,101 @@ to it.
   Git repository.
 - Docker with Compose v2 when using the containerized setup.
 
+## Manage a local slot
+
+`agent-hostctl` is a Go-only management CLI for the two supported execution
+modes. `doctor` validates the selected runner and reports its credential-free
+state. `run` supervises a native child until it exits or receives `SIGINT` or
+`SIGTERM`; Docker Compose starts detached and the command succeeds only after
+the service reports a running container.
+
+Build the host and manager without Node.js:
+
+```bash
+go build -o "${PWD}/bin/local-agent-host" ./cmd/local-agent-host
+go build -o "${PWD}/bin/agent-hostctl" ./cmd/agent-hostctl
+```
+
+For a native slot, keep host configuration in canonical `AGENT_HOST_*`
+variables and pass credentials only by file path. The manager deliberately
+does not accept raw Agent Host tokens or OpenAI/Anthropic credentials and does
+not read them from the environment:
+
+```bash
+export AGENT_HOST_BEARER_TOKEN_FILE=/absolute/private/path/agent-host-token
+export AGENT_HOST_PUBLIC_BASE_URL=http://127.0.0.1:8787
+agent_slot_directory=/absolute/private/path/agent-slots/agent-01
+mkdir -p "${agent_slot_directory}/codex" "${agent_slot_directory}/claude"
+chmod 700 \
+  "${agent_slot_directory}" \
+  "${agent_slot_directory}/codex" \
+  "${agent_slot_directory}/claude"
+
+"${PWD}/bin/agent-hostctl" doctor \
+  --mode native \
+  --instance-id agent-01 \
+  --workspace /absolute/path/to/dedicated/agent-01-worktree \
+  --slot-directory "${agent_slot_directory}" \
+  --native-executable "${PWD}/bin/local-agent-host"
+
+"${PWD}/bin/agent-hostctl" run \
+  --mode native \
+  --instance-id agent-01 \
+  --workspace /absolute/path/to/dedicated/agent-01-worktree \
+  --slot-directory "${agent_slot_directory}" \
+  --native-executable "${PWD}/bin/local-agent-host"
+```
+
+The slot-directory basename must equal `--instance-id`. Its derived
+`sessions.json`, `codex/`, and `claude/` paths isolate host state and local
+client authentication from every other native slot. Authenticate the installed
+clients against those dedicated homes before starting the slot:
+
+```bash
+CODEX_HOME="${agent_slot_directory}/codex" codex login --device-auth
+CLAUDE_CONFIG_DIR="${agent_slot_directory}/claude" claude auth login
+```
+
+For a Docker slot, the existing owner-only environment file remains the
+Compose configuration source. The manager pins both `AGENT_HOST_WORKSPACE` and
+`AGENT_WORKSPACE` to the validated `--workspace` value, overriding ambient or
+environment-file values so the logical slot and mounted workspace cannot
+diverge:
+
+```bash
+"${PWD}/bin/agent-hostctl" doctor \
+  --mode docker \
+  --instance-id agent-01 \
+  --workspace /absolute/path/to/dedicated/agent-01-clone \
+  --compose-file "${PWD}/compose.yaml" \
+  --env-file "${PWD}/.env.agent-01"
+
+"${PWD}/bin/agent-hostctl" run \
+  --mode docker \
+  --instance-id agent-01 \
+  --workspace /absolute/path/to/dedicated/agent-01-clone \
+  --compose-file "${PWD}/compose.yaml" \
+  --env-file "${PWD}/.env.agent-01"
+```
+
+The Docker command prints `started detached` when the slot is running. Its
+Compose project name is always exactly `--instance-id`; stop it with that same
+isolated project and environment file:
+
+```bash
+docker compose \
+  --project-name agent-01 \
+  --file "${PWD}/compose.yaml" \
+  --env-file "${PWD}/.env.agent-01" \
+  stop agent-host
+```
+
+Model, effort, and speed are not CLI settings. Each discovered Codex or Claude
+Code adapter advertises its validated combinations in its Agent Card, which
+remains the authoritative execution-profile catalog. This first CLI slice
+manages local processes only; remote enrollment and connector readiness will
+be added with the cluster-owned kagent connector rather than simulated here.
+
 ## Run with Docker
 
 The image contains the Go host, Go/Python build basics, and the native Linux
@@ -75,6 +170,7 @@ mkdir -m 700 .secrets
 openssl rand -hex 32 > .secrets/agent-host-token
 chmod 600 .secrets/agent-host-token
 cp .env.example .env.agent-01
+chmod 600 .env.agent-01
 ```
 
 Set `AGENT_HOST_BEARER_TOKEN_PATH` in `.env.agent-01` to the absolute token-file
