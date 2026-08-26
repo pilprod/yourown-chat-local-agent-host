@@ -1,0 +1,19 @@
+# Optional outbound-kagent overlay. Local-only Compose never loads this file,
+# so it has no placeholder secret or partial connector environment.
+services:
+  agent-host:
+    environment:
+      AGENT_HOST_CONNECTOR_CLUSTER_ID: "${AGENT_HOST_CONNECTOR_CLUSTER_ID:?set the kagent cluster ID}"
+      AGENT_HOST_CONNECTOR_CONTROL_PLANE_URL: "${AGENT_HOST_CONNECTOR_CONTROL_PLANE_URL:?set the kagent control-plane HTTPS URL}"
+      AGENT_HOST_CONNECTOR_ENDPOINT: "${AGENT_HOST_CONNECTOR_ENDPOINT:?set the kagent connector HTTPS endpoint}"
+      AGENT_HOST_CONNECTOR_DEVICE_ID: "${AGENT_HOST_CONNECTOR_DEVICE_ID:?set the enrolled device ID}"
+      AGENT_HOST_CONNECTOR_SLOT_ID: "${AGENT_HOST_CONNECTOR_SLOT_ID:-}"
+      AGENT_HOST_CONNECTOR_MAX_CONCURRENCY: "${AGENT_HOST_CONNECTOR_MAX_CONCURRENCY:-1}"
+      AGENT_HOST_CONNECTOR_TOKEN_FILE: "/run/secrets/agent-host-connector-token"
+    secrets:
+      - agent-host-bearer-token
+      - agent-host-connector-token
+
+secrets:
+  agent-host-connector-token:
+    file: "${AGENT_HOST_CONNECTOR_TOKEN_PATH:?set the path to a 0600 connector token file}"

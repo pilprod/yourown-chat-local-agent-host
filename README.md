@@ -25,6 +25,8 @@ advertised, and at least one supported client must be available.
 - Stateful agent slots that can be scaled without sharing workspaces, sessions,
   or CLI authentication volumes.
 - Loopback-only listener by default and Bearer authentication for remote use.
+- Outbound HTTPS registration and long polling through a cluster-owned kagent
+  gateway, with no inbound client connection required.
 - Legacy A2A v0.3 endpoints for existing integrations.
 
 This project is an execution bridge, not a coordinator. A parent kagent agent
@@ -119,6 +121,24 @@ diverge:
   --env-file "${PWD}/.env.agent-01"
 ```
 
+That command remains local-only because it supplies only the base file. When
+`.env.agent-01` contains the complete connector configuration, add the single
+validated connector overlay after the base file:
+
+```bash
+"${PWD}/bin/agent-hostctl" run \
+  --mode docker \
+  --instance-id agent-01 \
+  --workspace /absolute/path/to/dedicated/agent-01-clone \
+  --compose-file "${PWD}/compose.yaml" \
+  --compose-override "${PWD}/compose.connector.yaml" \
+  --env-file "${PWD}/.env.agent-01"
+```
+
+Use the same `--compose-override` flag with `doctor` to validate the merged
+configuration without starting it. The CLI supports one override path in this
+MVP and passes it as the second Compose `--file` argument.
+
 The Docker command prints `started detached` when the slot is running. Its
 Compose project name is always exactly `--instance-id`; stop it with that same
 isolated project and environment file:
@@ -133,9 +153,10 @@ docker compose \
 
 Model, effort, and speed are not CLI settings. Each discovered Codex or Claude
 Code adapter advertises its validated combinations in its Agent Card, which
-remains the authoritative execution-profile catalog. This first CLI slice
-manages local processes only; remote enrollment and connector readiness will
-be added with the cluster-owned kagent connector rather than simulated here.
+remains the authoritative execution-profile catalog. When outbound connector
+variables are present, `run` passes their non-secret profile fields and
+owner-only token-file path to the child. The host waits for every discovered
+runtime connector to become ready before opening its local listener.
 
 ## Run with Docker
 
@@ -192,6 +213,31 @@ docker compose --env-file .env.agent-01 up --detach --no-build
 docker compose --env-file .env.agent-01 ps
 curl --fail http://127.0.0.1:8787/healthz
 ```
+
+`compose.yaml` remains strictly local-only when connector variables are empty;
+it does not mount a placeholder connector secret. To enable outbound kagent
+registration, fill the connector fields in `.env.agent-01` and add the
+fail-closed overlay:
+
+```bash
+docker compose \
+  --file compose.yaml \
+  --file compose.connector.yaml \
+  --env-file .env.agent-01 \
+  config --quiet
+docker compose \
+  --file compose.yaml \
+  --file compose.connector.yaml \
+  --env-file .env.agent-01 \
+  up --detach --no-build
+```
+
+File-backed Compose secrets do not portably remap `uid`, `gid`, or `mode` in
+every Docker Compose implementation. The connector token source file therefore
+must be readable by container UID `1000`; startup fails closed when it is not.
+Once readable, the entrypoint copies the secret into its private tmpfs with mode
+`0600` before the Go process validates it. Omitting the overlay preserves the
+existing local-only startup and requires no connector token file.
 
 For local image development, build the same slot from source:
 
@@ -302,10 +348,17 @@ when both are set.
 | `AGENT_HOST_PUBLIC_BASE_URL` | `BRIDGE_PUBLIC_BASE_URL` | `http://<listen>` | Absolute base URL written into Agent Cards. |
 | `AGENT_HOST_BEARER_TOKEN` | `BRIDGE_BEARER_TOKEN` | unset | Bearer secret; when set, it must contain at least 32 bytes. |
 | `AGENT_HOST_BEARER_TOKEN_FILE` | `BRIDGE_BEARER_TOKEN_FILE` | unset | Read the Bearer secret from a file; mutually exclusive with the token variable. |
-| `AGENT_HOST_INSTANCE_ID` | none | `local` | Stable 1-63 character ID advertised by this stateful agent slot. |
+| `AGENT_HOST_INSTANCE_ID` | none | `local` | Stable 1-63 character lowercase DNS label advertised by this stateful agent slot. |
 | `AGENT_HOST_WORKSPACE` | `BRIDGE_WORKSPACE` | current directory | Fixed workspace boundary, resolved once at startup. |
 | `AGENT_HOST_STATE_FILE` | `BRIDGE_STATE_FILE` | user cache directory | Persistent session and idempotency state file. |
 | `AGENT_HOST_TURN_TIMEOUT` | `BRIDGE_TURN_TIMEOUT` | `30m` | Positive Go duration for one local-agent turn. |
+| `AGENT_HOST_CONNECTOR_CLUSTER_ID` | none | unset | Stable lowercase DNS-label identifier for the remote cluster profile; setting any connector field enables strict connector configuration. |
+| `AGENT_HOST_CONNECTOR_CONTROL_PLANE_URL` | none | unset | Absolute HTTPS control-plane URL for the cluster profile. |
+| `AGENT_HOST_CONNECTOR_ENDPOINT` | none | unset | Absolute HTTPS base URL for the cluster-owned reverse-connector broker. |
+| `AGENT_HOST_CONNECTOR_DEVICE_ID` | none | unset | Enrolled lowercase DNS-label device identity authorized by the connector token. |
+| `AGENT_HOST_CONNECTOR_SLOT_ID` | none | `AGENT_HOST_INSTANCE_ID` | Stateful slot identity registered for every locally available runtime. |
+| `AGENT_HOST_CONNECTOR_MAX_CONCURRENCY` | none | `1` | Broker concurrency for this process. The current single-workspace host accepts only `1`; scale with isolated slots. |
+| `AGENT_HOST_CONNECTOR_TOKEN_FILE` | none | unset | Absolute owner-only regular file containing only the device connector token. Raw connector-token environment variables are not supported. |
 | `CODEX_BIN` | none | auto-discovered | Explicit Codex executable path or command. |
 | `CODEX_SANDBOX` | none | `workspace-write` (`danger-full-access` in Compose) | Codex sandbox mode; see the container boundary note below. |
 | `CODEX_ALLOWED_MODELS` | none | CLI catalog | Optional comma-separated model allowlist advertised in the Agent Card. |
@@ -331,31 +384,54 @@ export CLAUDE_BIN=/absolute/path/to/claude
 go run ./cmd/local-agent-host
 ```
 
-## Connect a remote orchestrator
+## Connect to kagent
 
-Do not bind this process directly to a public interface. Keep it on loopback
-and place an authenticated, encrypted tunnel in front of it. Configure both
-the tunnel and the remote A2A client with a long, random Bearer token:
+The standard remote path is outbound: keep the local listener on loopback and
+let the host register each actually discovered runtime with the cluster-owned
+kagent gateway. Temporal and other orchestrators call kagent only; they never
+call this client process or its connector endpoint directly.
+
+For this MVP, provision a device token manually in the cluster, store it in a
+dedicated owner-only file, and configure the cluster profile. Automated client
+enrollment is not implemented yet:
 
 ```bash
 export AGENT_HOST_LISTEN=127.0.0.1:8787
-export AGENT_HOST_PUBLIC_BASE_URL=https://agent-host.example.com
-export AGENT_HOST_BEARER_TOKEN="$(openssl rand -hex 32)"
 export AGENT_HOST_WORKSPACE=/absolute/path/to/dedicated/worktree
+export AGENT_HOST_CONNECTOR_CLUSTER_ID=gke-yourown-chat
+export AGENT_HOST_CONNECTOR_CONTROL_PLANE_URL=https://kagent.example.com
+export AGENT_HOST_CONNECTOR_ENDPOINT=https://kagent.example.com/external-agents
+export AGENT_HOST_CONNECTOR_DEVICE_ID=device-01
+export AGENT_HOST_CONNECTOR_SLOT_ID=agent-01
+export AGENT_HOST_CONNECTOR_MAX_CONCURRENCY=1
+export AGENT_HOST_CONNECTOR_TOKEN_FILE=/absolute/private/path/kagent-device-token
+chmod 600 "${AGENT_HOST_CONNECTOR_TOKEN_FILE}"
 go run ./cmd/local-agent-host
 ```
 
-Then register one or both A2A v1 base URLs with the orchestrator:
+Configuration is atomic: if any connector variable is non-empty, cluster ID,
+both HTTPS URLs, device ID, and token file are all required. Slot ID defaults
+to `AGENT_HOST_INSTANCE_ID`. Startup registers one connector for Codex and/or
+Claude only when that runtime was discovered locally, and returns ready only
+after all registrations succeed. Connector polling forwards exactly the fixed
+A2A v1 invoke and Agent Card paths; it does not expose an inbound listener.
 
-```text
-https://agent-host.example.com/codex/v1
-https://agent-host.example.com/claude/v1
-```
+This startup barrier is the MVP readiness guarantee. A later fatal connector
+failure stops its poll loop and must be detected cluster-side; the local
+`/healthz` endpoint currently reports only process and local-HTTP health and
+does not yet publish continuous connector readiness.
 
-A non-loopback listener is rejected unless a token is configured. A
-non-loopback public URL additionally requires HTTPS. These checks are minimum
-guardrails, not a substitute for tunnel authentication, access policy, token
-rotation, and network restrictions.
+The connector token authenticates the device to the kagent gateway only. It is
+not the local HTTP Bearer token, is never forwarded to Codex or Claude, and is
+never accepted as raw environment content. The control-plane URL is validated
+and reserved for future enrollment/management; this manual-token MVP does not
+call it. Long polling uses `AGENT_HOST_CONNECTOR_ENDPOINT`.
+
+Cloudflare Access or another authenticated tunnel can still protect the local
+HTTP UI/API when a deployment wants remote human access, but it is optional
+and not part of the Temporal-to-kagent execution path. A non-loopback local
+listener remains rejected without its separate local Bearer token and HTTPS
+public URL.
 
 ## Workspace and execution safety
 
@@ -408,7 +484,8 @@ One process intentionally executes only one turn at a time. Scale capacity by
 running additional stateful slots, not by applying `docker compose up --scale`
 to one service definition. Every slot needs a unique:
 
-- `COMPOSE_PROJECT_NAME`, `AGENT_HOST_INSTANCE_ID`, host port, and public URL;
+- `COMPOSE_PROJECT_NAME`, `AGENT_HOST_INSTANCE_ID`, connector slot ID, host
+  port, and public URL;
 - standalone clone or complete container-visible Git worktree topology;
 - host-state, Codex-home, and Claude-home volume.
 
@@ -419,12 +496,11 @@ docker compose --env-file .env.agent-01 up --detach
 docker compose --env-file .env.agent-02 up --detach
 ```
 
-Register each slot URL as a distinct kagent external/remote agent. Routing must
-keep an A2A `contextId`, follow-up turns, and cancellation on its owning slot.
-Do not place these containers behind a stateless round-robin Service: the MVP
-uses local durable JSON state and a slot-local workspace. A future shared
-gateway can add context ownership, transactional state, leases, and fencing
-before load-balanced replicas are safe.
+Enroll each device and run every process/container with a distinct connector
+slot ID. The kagent gateway registers Codex and Claude independently under that
+slot and keeps A2A `contextId`, follow-up turns, and cancellation on its owning
+stateful slot. Do not clone one slot's state, workspace, or CLI-auth home across
+replicas; scale by creating another isolated slot.
 
 ## Release image
 

@@ -42,11 +42,24 @@ case "$1" in
       exit 2
     fi
     case "$AGENT_HOST_INSTANCE_ID" in
-      [!A-Za-z0-9]* | *[!A-Za-z0-9._-]*)
-        echo "AGENT_HOST_INSTANCE_ID must start with a letter or digit and contain only letters, digits, dots, underscores, or hyphens" >&2
+      -* | *- | *[!a-z0-9-]*)
+        echo "AGENT_HOST_INSTANCE_ID must be a lowercase DNS label" >&2
         exit 2
         ;;
     esac
+
+    if [ -n "${AGENT_HOST_CONNECTOR_TOKEN_FILE:-}" ]; then
+      if [ ! -r "$AGENT_HOST_CONNECTOR_TOKEN_FILE" ]; then
+        echo "AGENT_HOST_CONNECTOR_TOKEN_FILE is not readable" >&2
+        exit 2
+      fi
+      connector_token_copy=$(mktemp /tmp/agent-host-connector-token.XXXXXX)
+      cp "$AGENT_HOST_CONNECTOR_TOKEN_FILE" "$connector_token_copy"
+      chmod 600 "$connector_token_copy"
+      AGENT_HOST_CONNECTOR_TOKEN_FILE=$connector_token_copy
+      export AGENT_HOST_CONNECTOR_TOKEN_FILE
+      unset connector_token_copy
+    fi
 
     state_directory=$(dirname "${AGENT_HOST_STATE_FILE:-/var/lib/local-agent-host/sessions.json}")
     for writable_directory in \

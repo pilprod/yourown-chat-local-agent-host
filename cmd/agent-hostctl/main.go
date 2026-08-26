@@ -43,6 +43,7 @@ type options struct {
 	nativeExecutable string
 	dockerExecutable string
 	composeFile      string
+	composeOverride  string
 	environmentFile  string
 	service          string
 	dockerStop       time.Duration
@@ -143,6 +144,7 @@ func parseOptions(command string, arguments []string, deps dependencies) (option
 	flags.StringVar(&configured.nativeExecutable, "native-executable", defaultNativeExecutable, "native Local Agent Host executable")
 	flags.StringVar(&configured.dockerExecutable, "docker-executable", "docker", "Docker CLI executable")
 	flags.StringVar(&configured.composeFile, "compose-file", filepath.Join(workingDirectory, "compose.yaml"), "absolute Docker Compose file path")
+	flags.StringVar(&configured.composeOverride, "compose-override", "", "optional absolute Docker Compose override file path")
 	flags.StringVar(&configured.environmentFile, "env-file", "", "absolute owner-only Docker Compose environment file")
 	flags.StringVar(&configured.service, "service", defaultDockerService, "Docker Compose service name")
 	flags.DurationVar(&configured.dockerStop, "docker-stop-timeout", 45*time.Second, "Docker Compose stop timeout")
@@ -181,6 +183,7 @@ func buildRunner(configured options, deps dependencies) (runner.Runner, error) {
 			Config:           logical,
 			DockerExecutable: configured.dockerExecutable,
 			ComposeFile:      configured.composeFile,
+			ComposeOverride:  configured.composeOverride,
 			EnvironmentFile:  configured.environmentFile,
 			Service:          configured.service,
 			StopTimeout:      configured.dockerStop,
@@ -266,6 +269,10 @@ func nativeEnvironment(lookup func(string) (string, bool)) []string {
 		"SSL_CERT_FILE", "SSL_CERT_DIR",
 		"AGENT_HOST_LISTEN", "AGENT_HOST_PUBLIC_BASE_URL",
 		"AGENT_HOST_BEARER_TOKEN_FILE", "AGENT_HOST_TURN_TIMEOUT",
+		"AGENT_HOST_CONNECTOR_CLUSTER_ID", "AGENT_HOST_CONNECTOR_CONTROL_PLANE_URL",
+		"AGENT_HOST_CONNECTOR_ENDPOINT", "AGENT_HOST_CONNECTOR_DEVICE_ID",
+		"AGENT_HOST_CONNECTOR_SLOT_ID", "AGENT_HOST_CONNECTOR_MAX_CONCURRENCY",
+		"AGENT_HOST_CONNECTOR_TOKEN_FILE",
 		"BRIDGE_LISTEN", "BRIDGE_PUBLIC_BASE_URL",
 		"BRIDGE_BEARER_TOKEN_FILE", "BRIDGE_TURN_TIMEOUT",
 		"CODEX_BIN", "CODEX_SANDBOX", "CODEX_ALLOWED_MODELS",

@@ -47,6 +47,7 @@ func TestRunSupervisesNativeRunnerAndStopsOnContextCancellation(t *testing.T) {
 	workspace := t.TempDir()
 	slotDirectory := makeNativeSlot(t, "agent-01")
 	tokenFile := writeFile(t, slotDirectory, "bearer-token", 0o600)
+	connectorTokenFile := writeFile(t, slotDirectory, "connector-token", 0o600)
 	process := newFakeProcess()
 	ctx, cancel := context.WithCancel(context.Background())
 	executor := &fakeExecutor{
@@ -57,13 +58,20 @@ func TestRunSupervisesNativeRunnerAndStopsOnContextCancellation(t *testing.T) {
 	stdout := &bytes.Buffer{}
 	deps := testDependencies(t, workspace, executor, stdout)
 	values := map[string]string{
-		"PATH":                         "/usr/bin",
-		"HOME":                         "/Users/example",
-		"AGENT_HOST_BEARER_TOKEN_FILE": tokenFile,
+		"PATH":                                   "/usr/bin",
+		"HOME":                                   "/Users/example",
+		"AGENT_HOST_BEARER_TOKEN_FILE":           tokenFile,
+		"AGENT_HOST_CONNECTOR_CLUSTER_ID":        "cluster-1",
+		"AGENT_HOST_CONNECTOR_CONTROL_PLANE_URL": "https://control.example.test/api",
+		"AGENT_HOST_CONNECTOR_ENDPOINT":          "https://gateway.example.test/external-agent",
+		"AGENT_HOST_CONNECTOR_DEVICE_ID":         "device-1",
+		"AGENT_HOST_CONNECTOR_SLOT_ID":           "agent-01",
+		"AGENT_HOST_CONNECTOR_MAX_CONCURRENCY":   "1",
+		"AGENT_HOST_CONNECTOR_TOKEN_FILE":        connectorTokenFile,
 	}
 	deps.lookupEnv = func(name string) (string, bool) {
 		switch name {
-		case "AGENT_HOST_BEARER_TOKEN", "BRIDGE_BEARER_TOKEN",
+		case "AGENT_HOST_BEARER_TOKEN", "BRIDGE_BEARER_TOKEN", "AGENT_HOST_CONNECTOR_TOKEN",
 			"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
 			"AGENT_HOST_STATE_FILE", "BRIDGE_STATE_FILE", "CODEX_HOME", "CLAUDE_CONFIG_DIR":
 			t.Errorf("native environment attempted to read forbidden or runner-managed variable %q", name)
@@ -95,6 +103,13 @@ func TestRunSupervisesNativeRunnerAndStopsOnContextCancellation(t *testing.T) {
 		"HOME=/Users/example",
 		"PATH=/usr/bin",
 		"AGENT_HOST_BEARER_TOKEN_FILE=" + canonicalPath(t, tokenFile),
+		"AGENT_HOST_CONNECTOR_CLUSTER_ID=cluster-1",
+		"AGENT_HOST_CONNECTOR_CONTROL_PLANE_URL=https://control.example.test/api",
+		"AGENT_HOST_CONNECTOR_ENDPOINT=https://gateway.example.test/external-agent",
+		"AGENT_HOST_CONNECTOR_DEVICE_ID=device-1",
+		"AGENT_HOST_CONNECTOR_SLOT_ID=agent-01",
+		"AGENT_HOST_CONNECTOR_MAX_CONCURRENCY=1",
+		"AGENT_HOST_CONNECTOR_TOKEN_FILE=" + canonicalPath(t, connectorTokenFile),
 		"AGENT_HOST_INSTANCE_ID=agent-01",
 		"AGENT_HOST_WORKSPACE=" + canonicalWorkspace,
 		"AGENT_HOST_STATE_FILE=" + filepath.Join(canonicalSlot, "sessions.json"),
@@ -112,6 +127,7 @@ func TestRunSupervisesNativeRunnerAndStopsOnContextCancellation(t *testing.T) {
 func TestRunStartsDockerRunnerDetachedAndReportsRunning(t *testing.T) {
 	workspace := t.TempDir()
 	composeFile := writeFile(t, workspace, "compose.yaml", 0o644)
+	composeOverride := writeFile(t, workspace, "compose.connector.yaml", 0o644)
 	environmentFile := writeFile(t, workspace, ".env.agent-01", 0o600)
 	executor := &fakeExecutor{
 		resolvedPath: "/usr/bin/docker",
@@ -131,6 +147,7 @@ func TestRunStartsDockerRunnerDetachedAndReportsRunning(t *testing.T) {
 		"--instance-id", "agent-01",
 		"--workspace", workspace,
 		"--compose-file", composeFile,
+		"--compose-override", composeOverride,
 		"--env-file", environmentFile,
 	}, testDependencies(t, workspace, executor, stdout))
 	if err != nil {
@@ -143,6 +160,7 @@ func TestRunStartsDockerRunnerDetachedAndReportsRunning(t *testing.T) {
 	wantBase := []string{
 		"compose", "--project-name", "agent-01",
 		"--file", canonicalPath(t, composeFile),
+		"--file", canonicalPath(t, composeOverride),
 		"--env-file", canonicalPath(t, environmentFile),
 	}
 	if !reflect.DeepEqual(commands[0].Arguments, append(append([]string{}, wantBase...), "config", "--quiet")) {

@@ -28,12 +28,14 @@ var dockerClientEnvironmentAllowlist = []string{
 }
 
 // DockerConfig configures one Docker Compose project and service. The project
-// name is always Config.InstanceID. EnvironmentFile is passed to Docker Compose
-// by path and is never read by this package.
+// name is always Config.InstanceID. ComposeOverride, when present, follows the
+// base ComposeFile. EnvironmentFile is passed to Docker Compose by path and is
+// never read by this package.
 type DockerConfig struct {
 	Config           LogicalConfig
 	DockerExecutable string
 	ComposeFile      string
+	ComposeOverride  string
 	EnvironmentFile  string
 	Service          string
 	StopTimeout      time.Duration
@@ -243,6 +245,13 @@ func (r *DockerRunner) baseCommand(ctx context.Context) (Command, error) {
 	if err != nil {
 		return Command{}, err
 	}
+	composeOverride := ""
+	if r.config.ComposeOverride != "" {
+		composeOverride, err = canonicalSecureRegularFile(r.config.ComposeOverride, "Docker Compose override file", false)
+		if err != nil {
+			return Command{}, err
+		}
+	}
 	environmentFile := ""
 	if r.config.EnvironmentFile != "" {
 		environmentFile, err = canonicalSecureRegularFile(r.config.EnvironmentFile, "Docker environment file", true)
@@ -264,6 +273,9 @@ func (r *DockerRunner) baseCommand(ctx context.Context) (Command, error) {
 		"compose",
 		"--project-name", logical.InstanceID,
 		"--file", composeFile,
+	}
+	if composeOverride != "" {
+		arguments = append(arguments, "--file", composeOverride)
 	}
 	if environmentFile != "" {
 		arguments = append(arguments, "--env-file", environmentFile)
