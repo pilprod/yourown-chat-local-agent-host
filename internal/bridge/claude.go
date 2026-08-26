@@ -39,13 +39,13 @@ func newClaudeAdapter(cfg Config) (*claudeAdapter, error) {
 	}, nil
 }
 
-func (a *claudeAdapter) Run(ctx context.Context, previousSessionID, prompt string, options executionOptions) (string, string, error) {
+func (a *claudeAdapter) Run(ctx context.Context, previousSessionID, prompt string, options executionOptions, instruction invocationInstruction) (string, string, error) {
 	sessionID := previousSessionID
 	resume := sessionID != ""
 	if sessionID == "" {
 		sessionID = newUUID()
 	}
-	args := a.args(sessionID, resume, options)
+	args := a.args(sessionID, resume, options, instruction)
 	result, err := runProcessWithUnsetEnv(ctx, a.binary, args, a.workspace, prompt, claudeUnsetEnvironment(options))
 	if err != nil {
 		return "", sessionID, err
@@ -76,7 +76,7 @@ func (a *claudeAdapter) Run(ctx context.Context, previousSessionID, prompt strin
 	return strings.TrimSpace(response.Result), sessionID, nil
 }
 
-func (a *claudeAdapter) args(sessionID string, resume bool, options executionOptions) []string {
+func (a *claudeAdapter) args(sessionID string, resume bool, options executionOptions, instruction invocationInstruction) []string {
 	args := []string{"-p", "--output-format", "json", "--permission-mode", a.permissionMode, "--no-chrome"}
 	if options.Model != "" {
 		args = append(args, "--model", options.Model)
@@ -89,6 +89,9 @@ func (a *claudeAdapter) args(sessionID string, resume bool, options executionOpt
 		args = append(args, "--settings", `{"fastMode":false}`)
 	case "fast":
 		args = append(args, "--settings", `{"fastMode":true}`)
+	}
+	if instruction.Present {
+		args = append(args, "--append-system-prompt", instruction.Text)
 	}
 	if resume {
 		return append(args, "--resume", sessionID)

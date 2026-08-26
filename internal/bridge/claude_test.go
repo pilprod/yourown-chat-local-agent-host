@@ -21,7 +21,7 @@ func writeFakeClaude(t *testing.T, script string) string {
 func TestClaudeRunIgnoresTrailingNoticeAfterJSON(t *testing.T) {
 	binary := writeFakeClaude(t, `printf '{"result":"KAGENT_CLAUDE_OK","session_id":"11111111-1111-4111-8111-111111111111","is_error":false}\nClaude Code update available\n'`)
 	adapter := &claudeAdapter{binary: binary, workspace: t.TempDir(), permissionMode: "dontAsk"}
-	answer, sessionID, err := adapter.Run(context.Background(), "", "ping", executionOptions{})
+	answer, sessionID, err := adapter.Run(context.Background(), "", "ping", executionOptions{}, invocationInstruction{})
 	if err != nil {
 		t.Fatalf("Run error = %v", err)
 	}
@@ -36,7 +36,7 @@ func TestClaudeRunIgnoresTrailingNoticeAfterJSON(t *testing.T) {
 func TestClaudeRunIgnoresLeadingNoticeBeforeJSON(t *testing.T) {
 	binary := writeFakeClaude(t, `printf 'Checking for updates\n{"result":"OK","session_id":"11111111-1111-4111-8111-111111111111","is_error":false}\n'`)
 	adapter := &claudeAdapter{binary: binary, workspace: t.TempDir(), permissionMode: "dontAsk"}
-	answer, _, err := adapter.Run(context.Background(), "", "ping", executionOptions{})
+	answer, _, err := adapter.Run(context.Background(), "", "ping", executionOptions{}, invocationInstruction{})
 	if err != nil {
 		t.Fatalf("Run error = %v", err)
 	}
@@ -48,7 +48,7 @@ func TestClaudeRunIgnoresLeadingNoticeBeforeJSON(t *testing.T) {
 func TestClaudeRunParseErrorIncludesStdout(t *testing.T) {
 	binary := writeFakeClaude(t, `printf 'not json at all\n'`)
 	adapter := &claudeAdapter{binary: binary, workspace: t.TempDir(), permissionMode: "dontAsk"}
-	if _, _, err := adapter.Run(context.Background(), "", "ping", executionOptions{}); err == nil || !strings.Contains(err.Error(), "not json at all") {
+	if _, _, err := adapter.Run(context.Background(), "", "ping", executionOptions{}, invocationInstruction{}); err == nil || !strings.Contains(err.Error(), "not json at all") {
 		t.Fatalf("Run error = %v, want stdout diagnostic", err)
 	}
 }
@@ -56,37 +56,42 @@ func TestClaudeRunParseErrorIncludesStdout(t *testing.T) {
 func TestClaudeArgumentsIncludeExecutionOptions(t *testing.T) {
 	adapter := &claudeAdapter{permissionMode: "dontAsk"}
 	tests := []struct {
-		name      string
-		resume    bool
-		options   executionOptions
-		expected  []string
-		sessionID string
+		name        string
+		resume      bool
+		options     executionOptions
+		instruction invocationInstruction
+		expected    []string
+		sessionID   string
 	}{
 		{
-			name:      "new fast session",
-			sessionID: "11111111-1111-4111-8111-111111111111",
-			options:   executionOptions{Model: "opus", Effort: "high", Speed: "fast"},
+			name:        "new fast session",
+			sessionID:   "11111111-1111-4111-8111-111111111111",
+			options:     executionOptions{Model: "opus", Effort: "high", Speed: "fast"},
+			instruction: invocationInstruction{Text: "cluster policy", Present: true},
 			expected: []string{
 				"-p", "--output-format", "json", "--permission-mode", "dontAsk", "--no-chrome",
 				"--model", "opus", "--effort", "high", "--settings", `{"fastMode":true}`,
+				"--append-system-prompt", "cluster policy",
 				"--session-id", "11111111-1111-4111-8111-111111111111",
 			},
 		},
 		{
-			name:      "resumed standard session",
-			resume:    true,
-			sessionID: "22222222-2222-4222-8222-222222222222",
-			options:   executionOptions{Model: "sonnet", Effort: "low", Speed: "standard"},
+			name:        "resumed standard session",
+			resume:      true,
+			sessionID:   "22222222-2222-4222-8222-222222222222",
+			options:     executionOptions{Model: "sonnet", Effort: "low", Speed: "standard"},
+			instruction: invocationInstruction{Text: "cluster policy", Present: true},
 			expected: []string{
 				"-p", "--output-format", "json", "--permission-mode", "dontAsk", "--no-chrome",
 				"--model", "sonnet", "--effort", "low", "--settings", `{"fastMode":false}`,
+				"--append-system-prompt", "cluster policy",
 				"--resume", "22222222-2222-4222-8222-222222222222",
 			},
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if got := adapter.args(test.sessionID, test.resume, test.options); !reflect.DeepEqual(got, test.expected) {
+			if got := adapter.args(test.sessionID, test.resume, test.options, test.instruction); !reflect.DeepEqual(got, test.expected) {
 				t.Fatalf("args = %#v, want %#v", got, test.expected)
 			}
 		})
@@ -103,7 +108,7 @@ fi
 printf '{"result":"OK","session_id":"11111111-1111-4111-8111-111111111111","is_error":false}\n'
 `)
 	adapter := &claudeAdapter{binary: binary, workspace: t.TempDir(), permissionMode: "dontAsk"}
-	answer, _, err := adapter.Run(context.Background(), "", "ping", executionOptions{Effort: "high", Speed: "fast"})
+	answer, _, err := adapter.Run(context.Background(), "", "ping", executionOptions{Effort: "high", Speed: "fast"}, invocationInstruction{})
 	if err != nil {
 		t.Fatalf("Run error = %v", err)
 	}

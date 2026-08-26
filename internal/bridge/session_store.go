@@ -12,7 +12,8 @@ import (
 )
 
 const (
-	stateVersion          = 2
+	stateVersion          = 3
+	previousStateVersion  = 2
 	unknownOutcomeMessage = "previous execution has an unknown outcome after the agent host restarted; reconcile it manually or use a new A2A message ID"
 	maxInvocationRecords  = 256
 	maxSessionRecords     = 256
@@ -40,10 +41,11 @@ type invocationRecord struct {
 }
 
 type persistedState struct {
-	Version         int                         `json:"version"`
-	Sessions        map[string]string           `json:"sessions"`
-	SessionProfiles map[string]sessionProfile   `json:"sessionProfiles,omitempty"`
-	Invocations     map[string]invocationRecord `json:"invocations"`
+	Version                 int                           `json:"version"`
+	Sessions                map[string]string             `json:"sessions"`
+	SessionProfiles         map[string]sessionProfile     `json:"sessionProfiles,omitempty"`
+	SessionExternalProfiles map[string]externalProfilePin `json:"sessionExternalProfiles,omitempty"`
+	Invocations             map[string]invocationRecord   `json:"invocations"`
 }
 
 type sessionStore struct {
@@ -56,10 +58,11 @@ func loadSessionStore(path string) (*sessionStore, error) {
 	store := &sessionStore{
 		path: path,
 		state: persistedState{
-			Version:         stateVersion,
-			Sessions:        map[string]string{},
-			SessionProfiles: map[string]sessionProfile{},
-			Invocations:     map[string]invocationRecord{},
+			Version:                 stateVersion,
+			Sessions:                map[string]string{},
+			SessionProfiles:         map[string]sessionProfile{},
+			SessionExternalProfiles: map[string]externalProfilePin{},
+			Invocations:             map[string]invocationRecord{},
 		},
 	}
 	data, err := os.ReadFile(path)
@@ -112,14 +115,18 @@ func decodeState(data []byte) (persistedState, error) {
 		if err := json.Unmarshal(data, &state); err != nil {
 			return persistedState{}, fmt.Errorf("parse agent host state: %w", err)
 		}
-		if state.Version != stateVersion {
+		if state.Version != stateVersion && state.Version != previousStateVersion {
 			return persistedState{}, fmt.Errorf("unsupported agent host state version %d", state.Version)
 		}
+		state.Version = stateVersion
 		if state.Sessions == nil {
 			state.Sessions = map[string]string{}
 		}
 		if state.SessionProfiles == nil {
 			state.SessionProfiles = map[string]sessionProfile{}
+		}
+		if state.SessionExternalProfiles == nil {
+			state.SessionExternalProfiles = map[string]externalProfilePin{}
 		}
 		if state.Invocations == nil {
 			state.Invocations = map[string]invocationRecord{}
@@ -137,29 +144,34 @@ func decodeState(data []byte) (persistedState, error) {
 		sessions = map[string]string{}
 	}
 	return persistedState{
-		Version:         stateVersion,
-		Sessions:        sessions,
-		SessionProfiles: map[string]sessionProfile{},
-		Invocations:     map[string]invocationRecord{},
+		Version:                 stateVersion,
+		Sessions:                sessions,
+		SessionProfiles:         map[string]sessionProfile{},
+		SessionExternalProfiles: map[string]externalProfilePin{},
+		Invocations:             map[string]invocationRecord{},
 	}, nil
 }
 
 func sessionContextCount(state persistedState) int {
-	keys := make(map[string]struct{}, len(state.Sessions)+len(state.SessionProfiles))
+	keys := make(map[string]struct{}, len(state.Sessions)+len(state.SessionProfiles)+len(state.SessionExternalProfiles))
 	for key := range state.Sessions {
 		keys[key] = struct{}{}
 	}
 	for key := range state.SessionProfiles {
 		keys[key] = struct{}{}
 	}
+	for key := range state.SessionExternalProfiles {
+		keys[key] = struct{}{}
+	}
 	return len(keys)
 }
 
-func (s *sessionStore) executionContext(sessionKey string) (sessionID string, profile sessionProfile, profileKnown bool) {
+func (s *sessionStore) executionContext(sessionKey string) (sessionID string, profile sessionProfile, profileKnown bool, external externalProfilePin, externalKnown bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	profile, profileKnown = s.state.SessionProfiles[sessionKey]
-	return s.state.Sessions[sessionKey], profile, profileKnown
+	external, externalKnown = s.state.SessionExternalProfiles[sessionKey]
+	return s.state.Sessions[sessionKey], profile, profileKnown, external, externalKnown
 }
 
 // startInvocation durably reserves an incoming A2A message before a CLI is
@@ -178,7 +190,8 @@ func (s *sessionStore) startInvocation(invocationKey, requestDigest, sessionKey 
 	}
 	_, hasSession := s.state.Sessions[sessionKey]
 	_, hasProfile := s.state.SessionProfiles[sessionKey]
-	if !hasSession && !hasProfile && sessionContextCount(s.state) >= maxSessionRecords {
+	_, hasExternalProfile := s.state.SessionExternalProfiles[sessionKey]
+	if !hasSession && !hasProfile && !hasExternalProfile && sessionContextCount(s.state) >= maxSessionRecords {
 		return invocationRecord{}, previousSessionID, false, fmt.Errorf("agent host session retention limit reached")
 	}
 
@@ -204,7 +217,7 @@ func (s *sessionStore) startInvocation(invocationKey, requestDigest, sessionKey 
 	return record, previousSessionID, true, nil
 }
 
-func (s *sessionStore) finishInvocation(invocationKey, sessionKey string, status invocationStatus, response, sessionID, errorMessage string, options executionOptions, pinProfile bool) error {
+func (s *sessionStore) finishInvocation(invocationKey, sessionKey string, status invocationStatus, response, sessionID, errorMessage string, options executionOptions, pinProfile bool, external externalProfilePin, pinExternal bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -215,10 +228,11 @@ func (s *sessionStore) finishInvocation(invocationKey, sessionKey string, status
 	if len(response) > maxResponseBytes {
 		return fmt.Errorf("agent response exceeds the persistence limit")
 	}
-	if status == invocationCompleted && (sessionID != "" || pinProfile) {
+	if status == invocationCompleted && (sessionID != "" || pinProfile || pinExternal) {
 		_, hasSession := s.state.Sessions[sessionKey]
 		_, hasProfile := s.state.SessionProfiles[sessionKey]
-		if !hasSession && !hasProfile && sessionContextCount(s.state) >= maxSessionRecords {
+		_, hasExternalProfile := s.state.SessionExternalProfiles[sessionKey]
+		if !hasSession && !hasProfile && !hasExternalProfile && sessionContextCount(s.state) >= maxSessionRecords {
 			return fmt.Errorf("agent host session retention limit reached")
 		}
 	}
@@ -226,6 +240,11 @@ func (s *sessionStore) finishInvocation(invocationKey, sessionKey string, status
 	if status == invocationCompleted && pinProfile {
 		if existing, exists := s.state.SessionProfiles[sessionKey]; exists && existing != profile {
 			return fmt.Errorf("execution profile conflicts with the profile pinned to this context")
+		}
+	}
+	if status == invocationCompleted && pinExternal {
+		if existing, exists := s.state.SessionExternalProfiles[sessionKey]; exists && existing != external {
+			return fmt.Errorf("external agent profile conflicts with the profile pinned to this context")
 		}
 	}
 	updated := previous
@@ -240,11 +259,15 @@ func (s *sessionStore) finishInvocation(invocationKey, sessionKey string, status
 
 	previousSessionID, hadPreviousSession := s.state.Sessions[sessionKey]
 	previousProfile, hadPreviousProfile := s.state.SessionProfiles[sessionKey]
+	previousExternal, hadPreviousExternal := s.state.SessionExternalProfiles[sessionKey]
 	if status == invocationCompleted && sessionID != "" {
 		s.state.Sessions[sessionKey] = sessionID
 	}
 	if status == invocationCompleted && pinProfile {
 		s.state.SessionProfiles[sessionKey] = profile
+	}
+	if status == invocationCompleted && pinExternal {
+		s.state.SessionExternalProfiles[sessionKey] = external
 	}
 	if err := s.persistLocked(); err != nil {
 		s.state.Invocations[invocationKey] = previous
@@ -260,6 +283,13 @@ func (s *sessionStore) finishInvocation(invocationKey, sessionKey string, status
 				s.state.SessionProfiles[sessionKey] = previousProfile
 			} else {
 				delete(s.state.SessionProfiles, sessionKey)
+			}
+		}
+		if status == invocationCompleted && pinExternal {
+			if hadPreviousExternal {
+				s.state.SessionExternalProfiles[sessionKey] = previousExternal
+			} else {
+				delete(s.state.SessionExternalProfiles, sessionKey)
 			}
 		}
 		return err

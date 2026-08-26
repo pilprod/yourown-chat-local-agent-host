@@ -4,19 +4,22 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
 func TestCodexArgumentsIncludeExecutionOptionsBeforeResumeID(t *testing.T) {
 	adapter := &codexAdapter{sandbox: "workspace-write"}
 	options := executionOptions{Model: "gpt-5.6-sol", Effort: "high", Speed: "fast"}
-	args := adapter.args("session-id", "/tmp/output", options)
+	args := adapter.args("session-id", "/tmp/output", options, invocationInstruction{Text: "review carefully", Present: true})
 	want := []string{
 		"exec", "resume",
 		"--model", "gpt-5.6-sol",
 		"--config", `model_reasoning_effort="high"`,
 		"--config", `service_tier="fast"`,
 		"--enable", "fast_mode",
+		"--ignore-user-config",
+		"--config", `developer_instructions="review carefully"`,
 		"--json", "--output-last-message", "/tmp/output", "session-id", "-",
 	}
 	if !reflect.DeepEqual(args, want) {
@@ -37,11 +40,25 @@ func TestCodexStandardSpeedIsExplicit(t *testing.T) {
 	}
 }
 
-func TestCodexDangerFullAccessUsesExternalSandboxFlag(t *testing.T) {
-	adapter := &codexAdapter{sandbox: "danger-full-access"}
-	args := adapter.args("", "/tmp/output", executionOptions{})
+func TestCodexNativeWorkspaceWriteCommandUsesInvocationPolicy(t *testing.T) {
+	adapter := &codexAdapter{sandbox: "workspace-write"}
+	args := adapter.args("", "/tmp/output", executionOptions{}, invocationInstruction{Text: "native policy", Present: true})
 	want := []string{
-		"exec", "--json", "--color", "never",
+		"exec", "--ignore-user-config", "--config", `developer_instructions="native policy"`,
+		"--json", "--color", "never", "--approve-for-me",
+		"--output-last-message", "/tmp/output", "-",
+	}
+	if !reflect.DeepEqual(args, want) {
+		t.Fatalf("args = %#v, want %#v", args, want)
+	}
+}
+
+func TestCodexDockerCommandUsesExternalSandboxAndInvocationPolicy(t *testing.T) {
+	adapter := &codexAdapter{sandbox: "danger-full-access"}
+	args := adapter.args("", "/tmp/output", executionOptions{}, invocationInstruction{Text: "container policy", Present: true})
+	want := []string{
+		"exec", "--ignore-user-config", "--config", `developer_instructions="container policy"`,
+		"--json", "--color", "never",
 		"--dangerously-bypass-approvals-and-sandbox",
 		"--output-last-message", "/tmp/output", "-",
 	}
@@ -50,15 +67,33 @@ func TestCodexDangerFullAccessUsesExternalSandboxFlag(t *testing.T) {
 	}
 }
 
-func TestCodexDangerFullAccessPersistsOnResume(t *testing.T) {
+func TestCodexDockerCommandPersistsExternalSandboxAndPolicyOnResume(t *testing.T) {
 	adapter := &codexAdapter{sandbox: "danger-full-access"}
-	args := adapter.args("session-id", "/tmp/output", executionOptions{})
+	args := adapter.args("session-id", "/tmp/output", executionOptions{}, invocationInstruction{Text: "container policy", Present: true})
 	want := []string{
-		"exec", "resume", "--dangerously-bypass-approvals-and-sandbox",
+		"exec", "resume", "--ignore-user-config", "--config", `developer_instructions="container policy"`,
+		"--dangerously-bypass-approvals-and-sandbox",
 		"--json", "--output-last-message", "/tmp/output", "session-id", "-",
 	}
 	if !reflect.DeepEqual(args, want) {
 		t.Fatalf("args = %#v, want %#v", args, want)
+	}
+}
+
+func TestCodexInvocationInstructionIsScopedOnInitialAndResumeCommands(t *testing.T) {
+	adapter := &codexAdapter{sandbox: "read-only"}
+	instruction := invocationInstruction{Text: "line one\nline two", Present: true}
+	for _, args := range [][]string{
+		adapter.args("", "/tmp/output", executionOptions{}, instruction),
+		adapter.args("session-id", "/tmp/output", executionOptions{}, instruction),
+	} {
+		joined := strings.Join(args, "\x00")
+		if !strings.Contains(joined, "--ignore-user-config") || !strings.Contains(joined, `developer_instructions="line one\nline two"`) {
+			t.Fatalf("Codex invocation policy missing from args: %#v", args)
+		}
+		if args[len(args)-1] != "-" {
+			t.Fatalf("prompt is not supplied exclusively on stdin: %#v", args)
+		}
 	}
 }
 

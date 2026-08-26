@@ -49,6 +49,10 @@ func (e *agentExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestConte
 	if err != nil {
 		return e.fail(ctx, reqCtx, queue, "invalid execution profile: "+err.Error())
 	}
+	externalProfile, externalProfilePresent, err := parseExternalAgentProfile(ctx, reqCtx)
+	if err != nil {
+		return e.fail(ctx, reqCtx, queue, "invalid external agent profile: "+err.Error())
+	}
 	select {
 	case e.limiter <- struct{}{}:
 		defer func() { <-e.limiter }()
@@ -71,7 +75,7 @@ func (e *agentExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestConte
 	invocationKey := e.name + "/" + reqCtx.ContextID + "/" + reqCtx.Message.ID
 	sessionKey := e.name + "/" + reqCtx.ContextID
 
-	previousSessionID, pinnedProfile, profileKnown := e.sessions.executionContext(sessionKey)
+	previousSessionID, pinnedProfile, profileKnown, pinnedExternalProfile, externalProfileKnown := e.sessions.executionContext(sessionKey)
 	effectiveOptions, pinProfile, err := resolveExecutionOptions(previousSessionID, pinnedProfile, profileKnown, requestedOptions, profilePresent)
 	if err != nil {
 		return e.fail(ctx, reqCtx, queue, "invalid execution profile: "+err.Error())
@@ -79,8 +83,12 @@ func (e *agentExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestConte
 	if err := e.catalog.validate(effectiveOptions); err != nil {
 		return e.fail(ctx, reqCtx, queue, "invalid execution profile: "+err.Error())
 	}
+	instruction, externalPin, pinExternalProfile, err := resolveExternalAgentProfile(previousSessionID, pinnedExternalProfile, externalProfileKnown, externalProfile, externalProfilePresent)
+	if err != nil {
+		return e.fail(ctx, reqCtx, queue, "invalid external agent profile: "+err.Error())
+	}
 
-	digest := requestDigest(prompt, requestedOptions, profilePresent)
+	digest := requestDigest(prompt, requestedOptions, profilePresent, externalProfile, externalProfilePresent)
 	record, previousSessionID, started, err := e.sessions.startInvocation(invocationKey, digest, sessionKey, effectiveOptions)
 	if err != nil {
 		if strings.Contains(err.Error(), "conflicts") {
@@ -93,16 +101,16 @@ func (e *agentExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestConte
 	}
 
 	if err := turnCtx.Err(); err != nil {
-		if finishErr := e.sessions.finishInvocation(invocationKey, sessionKey, invocationCanceled, "", previousSessionID, "local agent turn canceled", effectiveOptions, false); finishErr != nil {
+		if finishErr := e.sessions.finishInvocation(invocationKey, sessionKey, invocationCanceled, "", previousSessionID, "local agent turn canceled", effectiveOptions, false, externalProfilePin{}, false); finishErr != nil {
 			return finishErr
 		}
 		return nil
 	}
 
-	response, sessionID, err := e.adapter.Run(turnCtx, previousSessionID, prompt, effectiveOptions)
+	response, sessionID, err := e.adapter.Run(turnCtx, previousSessionID, prompt, effectiveOptions, instruction)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
-			if finishErr := e.sessions.finishInvocation(invocationKey, sessionKey, invocationCanceled, "", sessionID, "local agent turn canceled", effectiveOptions, false); finishErr != nil {
+			if finishErr := e.sessions.finishInvocation(invocationKey, sessionKey, invocationCanceled, "", sessionID, "local agent turn canceled", effectiveOptions, false, externalProfilePin{}, false); finishErr != nil {
 				return finishErr
 			}
 			// The concurrent A2A cancel request owns the terminal canceled event.
@@ -112,19 +120,19 @@ func (e *agentExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestConte
 		if errors.Is(err, context.DeadlineExceeded) {
 			publicMessage = "local agent turn timed out"
 		}
-		if finishErr := e.sessions.finishInvocation(invocationKey, sessionKey, invocationFailed, "", sessionID, publicMessage, effectiveOptions, false); finishErr != nil {
+		if finishErr := e.sessions.finishInvocation(invocationKey, sessionKey, invocationFailed, "", sessionID, publicMessage, effectiveOptions, false, externalProfilePin{}, false); finishErr != nil {
 			return e.fail(ctx, reqCtx, queue, "local agent host state operation failed")
 		}
 		return e.fail(ctx, reqCtx, queue, publicMessage)
 	}
 	if len(response) > maxResponseBytes {
 		const publicMessage = "local agent response exceeds the 256 KiB limit"
-		if finishErr := e.sessions.finishInvocation(invocationKey, sessionKey, invocationFailed, "", sessionID, publicMessage, effectiveOptions, false); finishErr != nil {
+		if finishErr := e.sessions.finishInvocation(invocationKey, sessionKey, invocationFailed, "", sessionID, publicMessage, effectiveOptions, false, externalProfilePin{}, false); finishErr != nil {
 			return e.fail(ctx, reqCtx, queue, "local agent host state operation failed")
 		}
 		return e.fail(ctx, reqCtx, queue, publicMessage)
 	}
-	if err := e.sessions.finishInvocation(invocationKey, sessionKey, invocationCompleted, response, sessionID, "", effectiveOptions, pinProfile); err != nil {
+	if err := e.sessions.finishInvocation(invocationKey, sessionKey, invocationCompleted, response, sessionID, "", effectiveOptions, pinProfile, externalPin, pinExternalProfile); err != nil {
 		return e.fail(ctx, reqCtx, queue, "local agent host state operation failed")
 	}
 	return e.complete(ctx, reqCtx, queue, response, effectiveOptions)
@@ -186,7 +194,7 @@ func (e *agentExecutor) replay(ctx context.Context, reqCtx *a2asrv.RequestContex
 		event.Final = true
 		return queue.Write(ctx, event)
 	case invocationRunning:
-		if err := e.sessions.finishInvocation(invocationKey, sessionKey, invocationUnknownOutcome, "", record.SessionID, unknownOutcomeMessage, record.Options, false); err != nil {
+		if err := e.sessions.finishInvocation(invocationKey, sessionKey, invocationUnknownOutcome, "", record.SessionID, unknownOutcomeMessage, record.Options, false, externalProfilePin{}, false); err != nil {
 			return e.fail(ctx, reqCtx, queue, "local agent host state operation failed")
 		}
 		return e.fail(ctx, reqCtx, queue, unknownOutcomeMessage)
@@ -200,17 +208,31 @@ func promptDigest(prompt string) string {
 	return hex.EncodeToString(digest[:])
 }
 
-func requestDigest(prompt string, options executionOptions, profilePresent bool) string {
+func requestDigest(prompt string, options executionOptions, profilePresent bool, externalProfile externalAgentProfile, externalProfilePresent bool) string {
 	// Preserve the original prompt-only digest for requests that do not use the
 	// extension so cached invocations from older host versions remain replayable.
-	if !profilePresent {
+	if !profilePresent && !externalProfilePresent {
 		return promptDigest(prompt)
 	}
+	if !externalProfilePresent {
+		payload, err := json.Marshal(struct {
+			Version int              `json:"version"`
+			Prompt  string           `json:"prompt"`
+			Profile executionOptions `json:"profile"`
+		}{Version: 1, Prompt: prompt, Profile: options})
+		if err != nil {
+			panic(err)
+		}
+		digest := sha256.Sum256(payload)
+		return hex.EncodeToString(digest[:])
+	}
 	payload, err := json.Marshal(struct {
-		Version int              `json:"version"`
-		Prompt  string           `json:"prompt"`
-		Profile executionOptions `json:"profile"`
-	}{Version: 1, Prompt: prompt, Profile: options})
+		Version         int                  `json:"version"`
+		Prompt          string               `json:"prompt"`
+		ProfilePresent  bool                 `json:"profilePresent"`
+		Profile         executionOptions     `json:"profile"`
+		ExternalProfile externalAgentProfile `json:"externalProfile"`
+	}{Version: 2, Prompt: prompt, ProfilePresent: profilePresent, Profile: options, ExternalProfile: externalProfile})
 	if err != nil {
 		panic(err)
 	}

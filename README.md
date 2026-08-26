@@ -336,6 +336,47 @@ The Agent Card is authoritative because provider/account availability can
 differ. Codex model allowlists are optional; Claude defaults to
 `opus,sonnet,haiku`.
 
+## External agent profile extension
+
+The Agent Card returned through the process-local reverse connector also
+declares
+`https://yourown.chat/a2a/extensions/external-agent-profile/v1` with the exact
+capability parameters `{"version":"v1","instruction":true,"tools":false}`.
+The network Handler never advertises or accepts this extension, even with its
+local Bearer token. An unexported request-context marker set only by
+`InternalHandler` is the trust boundary; the reverse connector is the only
+production caller of that handler.
+
+kagent supplies the immutable compiled profile in top-level request metadata:
+
+```json
+{
+  "version": "v1",
+  "revision": "<64 lowercase SHA-256 hex characters>",
+  "instruction": "Review the requested change.",
+  "tools": []
+}
+```
+
+All four fields are required. Unknown or duplicate fields, message-level
+metadata, malformed revisions, and nonempty tool lists fail closed before a
+local CLI starts. Tools remain disabled until the host has explicit logical
+MCP mappings and per-slot isolation. Model, effort, speed, credentials,
+workspace paths, executable paths, and sandbox settings are not valid fields;
+model/effort/speed selection remains a separate request against the local
+execution-profile catalog above.
+
+The first successful turn pins the revision and canonical profile digest to
+the A2A context. Later turns must provide the identical profile, and the
+canonical invocation digest includes it for durable idempotency. Only the
+revision and digest are persisted, never the instruction text. Codex receives
+the instruction as an invocation-scoped `developer_instructions` override on
+both `codex exec` and `codex exec resume`; `--ignore-user-config` prevents
+unreviewed user configuration from changing the run while authentication still
+comes from `CODEX_HOME`. Claude receives it only through
+`--append-system-prompt`. The user prompt remains separate stdin input; there
+is no prompt-concatenation fallback.
+
 ## Configuration
 
 `AGENT_HOST_*` variables are the canonical configuration interface. The old
@@ -454,7 +495,9 @@ equivalent external sandbox or add broad host mounts. Claude Code defaults to
 
 The persistent state file contains session identifiers, prompt digests, and
 terminal results. Treat it as sensitive local data and do not commit, sync, or
-share it.
+share it. This release reads version-2 state and writes version 3 on the next
+transition; older binaries intentionally reject version-3 state so they cannot
+resume an external-profile session without its pinned policy.
 
 ## Durable retries and cancellation
 
