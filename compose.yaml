@@ -1,11 +1,10 @@
 services:
   agent-host:
-    image: ghcr.io/pilprod/yourown-chat-local-agent-host:${IMAGE_TAG:-dev}
+    image: "${AGENT_HOST_IMAGE_REF:-europe-west3-docker.pkg.dev/yourown-chat/docker-public/yourown-chat-local-agent-host:latest}"
     build:
       context: .
       args:
         GO_VERSION: "1.26.6"
-        NODE_VERSION: "22"
 
     restart: unless-stopped
     read_only: true
@@ -28,12 +27,12 @@ services:
       AGENT_HOST_WORKSPACE: "/workspace"
       AGENT_HOST_STATE_FILE: "/var/lib/local-agent-host/sessions.json"
       AGENT_HOST_TURN_TIMEOUT: "${AGENT_HOST_TURN_TIMEOUT:-30m}"
-      CODEX_HOME: "/home/node/.codex"
-      CLAUDE_CONFIG_DIR: "/home/node/.claude"
-      CODEX_BIN: "/opt/agent-tools/node_modules/.bin/codex"
+      CODEX_HOME: "/home/agent/.codex"
+      CLAUDE_CONFIG_DIR: "/home/agent/.claude"
+      CODEX_BIN: "/opt/codex/bin/codex"
       CODEX_ALLOWED_MODELS: "${CODEX_ALLOWED_MODELS:-}"
-      CODEX_SANDBOX: "${CODEX_SANDBOX:-workspace-write}"
-      CLAUDE_BIN: "/opt/agent-tools/node_modules/.bin/claude"
+      CODEX_SANDBOX: "${CODEX_SANDBOX:-danger-full-access}"
+      CLAUDE_BIN: "/usr/local/bin/claude"
       CLAUDE_ALLOWED_MODELS: "${CLAUDE_ALLOWED_MODELS:-opus,sonnet,haiku}"
       CLAUDE_PERMISSION_MODE: "${CLAUDE_PERMISSION_MODE:-dontAsk}"
       DISABLE_AUTOUPDATER: "1"
@@ -46,12 +45,12 @@ services:
         source: "${AGENT_WORKSPACE:?set an absolute path to a dedicated clone}"
         target: /workspace
       - agent-state:/var/lib/local-agent-host
-      - codex-home:/home/node/.codex
-      - claude-home:/home/node/.claude
+      - codex-home:/home/agent/.codex
+      - claude-home:/home/agent/.claude
 
     tmpfs:
       - /tmp:rw,nosuid,nodev,mode=1777,size=512m
-      - /home/node/.cache:rw,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=256m
+      - /home/agent/.cache:rw,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=256m
 
 secrets:
   agent-host-bearer-token:

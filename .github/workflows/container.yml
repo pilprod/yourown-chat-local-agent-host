@@ -26,11 +26,6 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: container/package-lock.json
       - name: Test
         run: go test ./...
       - name: Vet
@@ -39,10 +34,34 @@ jobs:
         run: go mod verify
       - name: Scan Go dependencies
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
-      - name: Validate container package lock
-        run: npm ci --prefix container --ignore-scripts --no-audit --no-fund
-      - name: Audit container packages
-        run: npm audit --prefix container --omit=dev --audit-level=high
+      - name: Validate native CLI lock
+        shell: sh
+        run: |
+          set -eu
+          . ./container/native-clis.lock
+          for checksum in \
+            "$CODEX_LINUX_AMD64_SHA512" \
+            "$CODEX_LINUX_ARM64_SHA512" \
+            "$CLAUDE_LINUX_AMD64_SHA512" \
+            "$CLAUDE_LINUX_ARM64_SHA512"
+          do
+            printf '%s\n' "$checksum" | grep -Eq '^[0-9a-f]{128}$'
+          done
+          for url in \
+            "$CODEX_LINUX_AMD64_URL" \
+            "$CODEX_LINUX_ARM64_URL" \
+            "$CLAUDE_LINUX_AMD64_URL" \
+            "$CLAUDE_LINUX_ARM64_URL"
+          do
+            case "$url" in
+              https://registry.npmjs.org/*) ;;
+              *) printf 'unexpected native CLI origin: %s\n' "$url" >&2; exit 1 ;;
+            esac
+          done
+          case "$CODEX_LINUX_AMD64_URL" in *"codex-$CODEX_VERSION-linux-x64.tgz") ;; *) exit 1 ;; esac
+          case "$CODEX_LINUX_ARM64_URL" in *"codex-$CODEX_VERSION-linux-arm64.tgz") ;; *) exit 1 ;; esac
+          case "$CLAUDE_LINUX_AMD64_URL" in *"claude-code-linux-x64-$CLAUDE_VERSION.tgz") ;; *) exit 1 ;; esac
+          case "$CLAUDE_LINUX_ARM64_URL" in *"claude-code-linux-arm64-$CLAUDE_VERSION.tgz") ;; *) exit 1 ;; esac
 
   image:
     needs: verify

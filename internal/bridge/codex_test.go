@@ -37,6 +37,31 @@ func TestCodexStandardSpeedIsExplicit(t *testing.T) {
 	}
 }
 
+func TestCodexDangerFullAccessUsesExternalSandboxFlag(t *testing.T) {
+	adapter := &codexAdapter{sandbox: "danger-full-access"}
+	args := adapter.args("", "/tmp/output", executionOptions{})
+	want := []string{
+		"exec", "--json", "--color", "never",
+		"--dangerously-bypass-approvals-and-sandbox",
+		"--output-last-message", "/tmp/output", "-",
+	}
+	if !reflect.DeepEqual(args, want) {
+		t.Fatalf("args = %#v, want %#v", args, want)
+	}
+}
+
+func TestCodexDangerFullAccessPersistsOnResume(t *testing.T) {
+	adapter := &codexAdapter{sandbox: "danger-full-access"}
+	args := adapter.args("session-id", "/tmp/output", executionOptions{})
+	want := []string{
+		"exec", "resume", "--dangerously-bypass-approvals-and-sandbox",
+		"--json", "--output-last-message", "/tmp/output", "session-id", "-",
+	}
+	if !reflect.DeepEqual(args, want) {
+		t.Fatalf("args = %#v, want %#v", args, want)
+	}
+}
+
 func TestCodexExecutionCatalogUsesBundledModelCapabilities(t *testing.T) {
 	directory := t.TempDir()
 	binary := filepath.Join(directory, "codex")

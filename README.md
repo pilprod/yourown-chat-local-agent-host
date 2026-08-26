@@ -44,12 +44,28 @@ to it.
 
 ## Run with Docker
 
-The image contains the Go host, Go/Node/Python build basics,
-`@openai/codex@0.149.1`, and `@anthropic-ai/claude-code@2.1.246`. It runs as an
-unprivileged user with a read-only root filesystem. The workspace, host state,
-Codex home, and Claude home are separate writable mounts. Derive a
-project-specific image when an agent needs extra tools such as Terraform,
-kubectl, cloud CLIs, or language SDKs.
+The image contains the Go host, Go/Python build basics, and the native Linux
+binaries from `@openai/codex@0.149.1` and
+`@anthropic-ai/claude-code@2.1.246`. Their platform-specific archives are
+verified against SHA-512 digests pinned in `container/native-clis.lock`.
+Node.js and npm are not used in any image stage. The runtime is an unprivileged
+user on a read-only root filesystem. The workspace, host state, Codex home, and
+Claude home are separate writable mounts. Derive a project-specific image when
+an agent needs extra tools such as Node, Terraform, kubectl, cloud CLIs, or
+language SDKs.
+
+The public release target is
+`europe-west3-docker.pkg.dev/yourown-chat/docker-public/yourown-chat-local-agent-host`.
+It is intentionally separate from the internal `docker` repository so making
+the client image anonymously readable cannot expose unrelated platform images.
+Set `AGENT_HOST_IMAGE_REF` to a version tag for interactive testing and to an
+immutable `@sha256:...` reference for managed client deployments.
+
+The image keeps the Codex Apache 2.0 license/NOTICE and Claude Code's published
+license file. Claude Code is copied without modification and every end user
+must authenticate through Anthropic's own flow with their own eligible account
+or credential. Operating or distributing the Claude-enabled image remains
+subject to [Anthropic's applicable commercial and product terms](https://code.claude.com/docs/en/legal-and-compliance).
 
 Create a private token file, copy the example environment, and set the absolute
 workspace path and public URL:
@@ -72,7 +88,16 @@ docker compose --env-file .env.agent-01 run --rm \
   --entrypoint claude agent-host auth login
 ```
 
-Then build and start the slot:
+Pull and start a published release without a local toolchain or source build:
+
+```bash
+docker compose --env-file .env.agent-01 pull
+docker compose --env-file .env.agent-01 up --detach --no-build
+docker compose --env-file .env.agent-01 ps
+curl --fail http://127.0.0.1:8787/healthz
+```
+
+For local image development, build the same slot from source:
 
 ```bash
 docker compose --env-file .env.agent-01 up --build --detach
@@ -186,7 +211,7 @@ when both are set.
 | `AGENT_HOST_STATE_FILE` | `BRIDGE_STATE_FILE` | user cache directory | Persistent session and idempotency state file. |
 | `AGENT_HOST_TURN_TIMEOUT` | `BRIDGE_TURN_TIMEOUT` | `30m` | Positive Go duration for one local-agent turn. |
 | `CODEX_BIN` | none | auto-discovered | Explicit Codex executable path or command. |
-| `CODEX_SANDBOX` | none | `workspace-write` | Codex sandbox mode. |
+| `CODEX_SANDBOX` | none | `workspace-write` (`danger-full-access` in Compose) | Codex sandbox mode; see the container boundary note below. |
 | `CODEX_ALLOWED_MODELS` | none | CLI catalog | Optional comma-separated model allowlist advertised in the Agent Card. |
 | `CLAUDE_BIN` | none | auto-discovered | Explicit Claude Code executable path or command. |
 | `CLAUDE_PERMISSION_MODE` | none | `dontAsk` | Claude Code permission mode. |
@@ -245,10 +270,15 @@ Use a dedicated worktree containing only the repository the agent should
 modify; never point the host at a home directory or a directory containing
 unrelated credentials.
 
-The default Codex mode is `workspace-write`. The default Claude Code mode is
+The native-host Codex default is `workspace-write`. The Compose profile uses
+`danger-full-access` inside the container because Codex's nested Linux
+bubblewrap sandbox needs capabilities and relaxed seccomp/AppArmor that this
+profile intentionally does not grant. In this mode the adapter passes Codex's
+external-sandbox flag, while Docker remains the process/filesystem boundary:
+non-root UID, read-only root, all capabilities dropped, no-new-privileges, and
+only explicit workspace/auth/state mounts. Do not use this setting outside an
+equivalent external sandbox or add broad host mounts. Claude Code defaults to
 `dontAsk`, so operations that require an interactive approval are denied.
-Review these settings and the local client configuration before allowing a
-remote caller to submit work.
 
 The persistent state file contains session identifiers, prompt digests, and
 terminal results. Treat it as sensitive local data and do not commit, sync, or
@@ -299,6 +329,20 @@ Do not place these containers behind a stateless round-robin Service: the MVP
 uses local durable JSON state and a slot-local workspace. A future shared
 gateway can add context ownership, transactional state, leases, and fencing
 before load-balanced replicas are safe.
+
+## Release image
+
+`cloudbuild.yaml` is the Google Cloud release entrypoint. It verifies Go,
+builds `linux/amd64` and `linux/arm64` with SBOM and maximum provenance,
+publishes an immutable `git-<full-sha>` candidate, runs the Node-free and
+hardened Agent Host smoke tests, and only then promotes SemVer and moving tags.
+
+The release infrastructure must provide the separate public `docker-public`
+repository, anonymous Artifact Registry Reader access, a repository-scoped
+Cloud Build writer, and the existing private GitHub connection. Publication is
+fail-closed until the release trigger explicitly sets
+`_CLAUDE_COMMERCIAL_TERMS_ACCEPTED=true` after the applicable Anthropic terms
+have been confirmed. Provider credentials are never embedded in the image.
 
 ## Development
 

@@ -1,0 +1,15 @@
+# Native Linux CLI artifacts. The SHA-512 values are the npm registry SRI
+# digests converted to hexadecimal so the image build can verify downloads
+# without installing Node.js or npm.
+
+CODEX_VERSION=0.149.1
+CODEX_LINUX_AMD64_URL=https://registry.npmjs.org/@openai/codex/-/codex-0.149.1-linux-x64.tgz
+CODEX_LINUX_AMD64_SHA512=39fe5f19882beed00cb328fabe15dbe3f44cfd4a00dd9abc04b7a05010c2d3d50dcb55d32c660fff65c3f945fccf7aa1d0d0f0c587428c52167433628ca66081
+CODEX_LINUX_ARM64_URL=https://registry.npmjs.org/@openai/codex/-/codex-0.149.1-linux-arm64.tgz
+CODEX_LINUX_ARM64_SHA512=3aac547d9d5356f1ddd7ccc73ca2bff19465a64f15cb5d6683908c1da2f135695d4dbc152260cab522d64fe9bc9b834ce52cf83db8ed64cad54ff45fa415bf99
+
+CLAUDE_VERSION=2.1.246
+CLAUDE_LINUX_AMD64_URL=https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.246.tgz
+CLAUDE_LINUX_AMD64_SHA512=d4136f8709e0be8f0002859c41bfbd4d6810dc676fc1fae2cf86c111bb08e7dacaa9d9b4fff3b4ffac6ea6559e3d4b853562bb67a9d66f04fca4465dffd8d8f5
+CLAUDE_LINUX_ARM64_URL=https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64/-/claude-code-linux-arm64-2.1.246.tgz
+CLAUDE_LINUX_ARM64_SHA512=96ce6921861370b75265c186277bc514053666b2fa611560fc5fa933cedcfa3f79358ced11b2affcdf51df944ecfcdeef9f131f0e963803815ff9c4173d38593

@@ -85,16 +85,25 @@ func readFileLimited(path string, limit int) ([]byte, error) {
 func (a *codexAdapter) args(previousSessionID, outputPath string, options executionOptions) []string {
 	if previousSessionID != "" {
 		args := appendCodexExecutionOptions([]string{"exec", "resume"}, options)
+		if a.sandbox == "danger-full-access" {
+			args = append(args, "--dangerously-bypass-approvals-and-sandbox")
+		}
 		return append(args, "--json", "--output-last-message", outputPath, previousSessionID, "-")
 	}
 
 	args := appendCodexExecutionOptions([]string{"exec"}, options)
 	args = append(args, "--json", "--color", "never")
-	if a.sandbox == "workspace-write" {
+	switch a.sandbox {
+	case "workspace-write":
 		// --approve-for-me already selects the workspace-write sandbox and is
 		// mutually exclusive with an explicit --sandbox in current Codex CLI.
 		args = append(args, "--approve-for-me")
-	} else {
+	case "danger-full-access":
+		// This mode is for a container or VM that already provides the
+		// filesystem/process boundary. It also disables interactive approvals,
+		// which cannot be completed through the A2A execution path.
+		args = append(args, "--dangerously-bypass-approvals-and-sandbox")
+	default:
 		args = append(args, "--sandbox", a.sandbox)
 	}
 	return append(args, "--output-last-message", outputPath, "-")

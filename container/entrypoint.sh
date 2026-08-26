@@ -50,8 +50,8 @@ case "$1" in
 
     state_directory=$(dirname "${AGENT_HOST_STATE_FILE:-/var/lib/local-agent-host/sessions.json}")
     for writable_directory in \
-      "${CODEX_HOME:-/home/node/.codex}" \
-      "${CLAUDE_CONFIG_DIR:-/home/node/.claude}" \
+      "${CODEX_HOME:-/home/agent/.codex}" \
+      "${CLAUDE_CONFIG_DIR:-/home/agent/.claude}" \
       "$state_directory"
     do
       if [ ! -d "$writable_directory" ] || [ ! -w "$writable_directory" ]; then

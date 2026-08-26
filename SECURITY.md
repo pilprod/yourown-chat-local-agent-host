@@ -51,10 +51,16 @@ disclosure timeline with the reporter.
   SSH agent, cloud credentials, keychain, and network access.
 - Review `CODEX_SANDBOX`, `CLAUDE_PERMISSION_MODE`, and the local clients' own
   permissions before accepting remote tasks.
+- The Compose profile deliberately runs Codex with its external-sandbox mode:
+  nested bubblewrap is incompatible with the profile's dropped capabilities
+  and default seccomp/AppArmor. Docker must remain the outer boundary; never
+  reuse `danger-full-access` on an unsandboxed host process.
 - Treat the Agent Host state file as sensitive. It contains session identifiers
   and terminal invocation results and must remain owner-readable only.
 - Give every scaled slot a separate workspace, host-state volume, Codex home,
   Claude home, public URL, and token. Do not use stateless round-robin routing.
+- Pin public client deployments with `AGENT_HOST_IMAGE_REF` set to an immutable
+  image digest; moving tags are suitable only for explicit test upgrades.
 - Keep the host, Go toolchain, local clients, tunnel software, and operating
   system patched.
 
