@@ -161,6 +161,21 @@ func TestParseModelList(t *testing.T) {
 	}
 }
 
+func TestInstanceIDMustBeLowercaseDNSLabel(t *testing.T) {
+	for _, value := range []string{"Agent-01", "agent_01", "agent.01", "-agent", "agent-"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("AGENT_HOST_INSTANCE_ID", value)
+			if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "lowercase DNS label") {
+				t.Fatalf("LoadConfig() error = %v", err)
+			}
+		})
+	}
+	t.Setenv("AGENT_HOST_INSTANCE_ID", "agent-01")
+	if _, err := LoadConfig(); err != nil {
+		t.Fatalf("LoadConfig() rejected DNS label: %v", err)
+	}
+}
+
 func unsetEnvForTest(t *testing.T, name string) {
 	t.Helper()
 	value, existed := os.LookupEnv(name)

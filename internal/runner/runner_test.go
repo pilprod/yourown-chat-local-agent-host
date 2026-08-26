@@ -90,6 +90,13 @@ func TestNativeRunnerValidate(t *testing.T) {
 			wantError: "use AGENT_HOST_BEARER_TOKEN_FILE",
 		},
 		{
+			name: "raw connector credential",
+			mutate: func(config *NativeConfig) {
+				config.Environment = append(config.Environment, "AGENT_HOST_CONNECTOR_TOKEN=secret")
+			},
+			wantError: "use AGENT_HOST_CONNECTOR_TOKEN_FILE",
+		},
+		{
 			name: "provider credential",
 			mutate: func(config *NativeConfig) {
 				config.Environment = append(config.Environment, "OPENAI_API_KEY=secret")
@@ -338,10 +345,12 @@ func TestNativeRunnerExitAndStopTimeout(t *testing.T) {
 func TestDockerRunnerValidate(t *testing.T) {
 	workspace := t.TempDir()
 	composeFile := writeTestFile(t, workspace, "compose.yaml", 0o644)
+	composeOverride := writeTestFile(t, workspace, "compose.connector.yaml", 0o644)
 	environmentFile := writeTestFile(t, workspace, ".env.agent-01", 0o600)
 	base := DockerConfig{
 		Config:          LogicalConfig{Mode: ModeDocker, InstanceID: "agent-01", Workspace: workspace},
 		ComposeFile:     composeFile,
+		ComposeOverride: composeOverride,
 		EnvironmentFile: environmentFile,
 		Service:         "agent-host",
 	}
@@ -374,6 +383,22 @@ func TestDockerRunnerValidate(t *testing.T) {
 			},
 			executor:  &fakeExecutor{lookPath: "/usr/bin/docker"},
 			wantError: "absolute path",
+		},
+		{
+			name: "relative compose override",
+			mutate: func(config *DockerConfig) {
+				config.ComposeOverride = "compose.connector.yaml"
+			},
+			executor:  &fakeExecutor{lookPath: "/usr/bin/docker"},
+			wantError: "override file must be an absolute path",
+		},
+		{
+			name: "compose override is not regular",
+			mutate: func(config *DockerConfig) {
+				config.ComposeOverride = workspace
+			},
+			executor:  &fakeExecutor{lookPath: "/usr/bin/docker"},
+			wantError: "override file must be a regular file",
 		},
 		{
 			name: "bad service",
@@ -460,6 +485,35 @@ func TestDockerRunnerRejectsMutableOrLinkedComposeConfiguration(t *testing.T) {
 		}, &fakeExecutor{lookPath: "/usr/bin/docker"})
 
 		assertErrorContains(t, runner.Validate(context.Background()), "must not be a symbolic link")
+	})
+
+	t.Run("writable override", func(t *testing.T) {
+		workspace := t.TempDir()
+		runner := NewDockerRunner(DockerConfig{
+			Config:          LogicalConfig{Mode: ModeDocker, InstanceID: "agent-01", Workspace: workspace},
+			ComposeFile:     writeTestFile(t, workspace, "compose.yaml", 0o644),
+			ComposeOverride: writeTestFile(t, workspace, "compose.connector.yaml", 0o664),
+			Service:         "agent-host",
+		}, &fakeExecutor{lookPath: "/usr/bin/docker"})
+
+		assertErrorContains(t, runner.Validate(context.Background()), "override file must not be writable by group")
+	})
+
+	t.Run("symbolic link override", func(t *testing.T) {
+		workspace := t.TempDir()
+		target := writeTestFile(t, workspace, "compose-target.yaml", 0o644)
+		override := filepath.Join(workspace, "compose.connector.yaml")
+		if err := os.Symlink(target, override); err != nil {
+			t.Skipf("symbolic links unavailable: %v", err)
+		}
+		runner := NewDockerRunner(DockerConfig{
+			Config:          LogicalConfig{Mode: ModeDocker, InstanceID: "agent-01", Workspace: workspace},
+			ComposeFile:     writeTestFile(t, workspace, "compose.yaml", 0o644),
+			ComposeOverride: override,
+			Service:         "agent-host",
+		}, &fakeExecutor{lookPath: "/usr/bin/docker"})
+
+		assertErrorContains(t, runner.Validate(context.Background()), "override file must not be a symbolic link")
 	})
 
 	t.Run("writable parent", func(t *testing.T) {
@@ -552,15 +606,20 @@ func TestDockerRunnerScrubsAmbientEnvironmentAndBindsSlot(t *testing.T) {
 	if got := environment["AGENT_HOST_WORKSPACE"]; got != canonicalWorkspace {
 		t.Fatalf("AGENT_HOST_WORKSPACE = %q, want %q", got, canonicalWorkspace)
 	}
-	wantPrefix := []string{"compose", "--project-name", "agent-01"}
-	if !reflect.DeepEqual(commands[0].Arguments[:len(wantPrefix)], wantPrefix) {
-		t.Fatalf("Docker arguments prefix = %#v, want %#v", commands[0].Arguments[:len(wantPrefix)], wantPrefix)
+	wantArguments := []string{
+		"compose", "--project-name", "agent-01",
+		"--file", mustEvalSymlinks(t, composeFile),
+		"ps", "--all", "--quiet", "agent-host",
+	}
+	if !reflect.DeepEqual(commands[0].Arguments, wantArguments) {
+		t.Fatalf("Docker arguments = %#v, want %#v", commands[0].Arguments, wantArguments)
 	}
 }
 
 func TestDockerRunnerLifecycleCommands(t *testing.T) {
 	workspace := t.TempDir()
 	composeFile := writeTestFile(t, workspace, "compose.yaml", 0o644)
+	composeOverride := writeTestFile(t, workspace, "compose.connector.yaml", 0o644)
 	environmentFile := writeTestFile(t, workspace, ".env.agent-01", 0o600)
 	executor := &fakeExecutor{
 		lookPath: "/usr/bin/docker",
@@ -576,6 +635,7 @@ func TestDockerRunnerLifecycleCommands(t *testing.T) {
 	runner := NewDockerRunner(DockerConfig{
 		Config:          LogicalConfig{Mode: ModeDocker, InstanceID: "agent-01", Workspace: workspace},
 		ComposeFile:     composeFile,
+		ComposeOverride: composeOverride,
 		EnvironmentFile: environmentFile,
 		Service:         "agent-host",
 		StopTimeout:     1500 * time.Millisecond,
@@ -598,6 +658,7 @@ func TestDockerRunnerLifecycleCommands(t *testing.T) {
 	base := []string{
 		"compose", "--project-name", "agent-01",
 		"--file", mustEvalSymlinks(t, composeFile),
+		"--file", mustEvalSymlinks(t, composeOverride),
 		"--env-file", mustEvalSymlinks(t, environmentFile),
 	}
 	wantArguments := [][]string{

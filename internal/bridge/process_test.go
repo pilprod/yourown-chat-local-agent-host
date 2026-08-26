@@ -72,6 +72,7 @@ func TestRunProcessNeverExposesAgentHostSecrets(t *testing.T) {
 	script := filepath.Join(directory, "inspect-environment")
 	source := "#!/bin/sh\n" +
 		"if [ -n \"${AGENT_HOST_BEARER_TOKEN+x}\" ] || [ -n \"${AGENT_HOST_BEARER_TOKEN_FILE+x}\" ] || " +
+		"[ -n \"${AGENT_HOST_CONNECTOR_TOKEN+x}\" ] || [ -n \"${AGENT_HOST_CONNECTOR_TOKEN_FILE+x}\" ] || " +
 		"[ -n \"${BRIDGE_BEARER_TOKEN+x}\" ] || [ -n \"${BRIDGE_BEARER_TOKEN_FILE+x}\" ]; then exit 9; fi\n" +
 		"printf clean\n"
 	if err := os.WriteFile(script, []byte(source), 0o700); err != nil {

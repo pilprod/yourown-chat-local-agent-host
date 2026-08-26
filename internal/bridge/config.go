@@ -13,6 +13,8 @@ import (
 	"time"
 )
 
+var instanceIDPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+
 type Config struct {
 	ListenAddress        string
 	PublicBaseURL        string
@@ -67,8 +69,8 @@ func LoadConfig() (Config, error) {
 		return Config{}, err
 	}
 	instanceID := envOr("AGENT_HOST_INSTANCE_ID", "local")
-	if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`).MatchString(instanceID) {
-		return Config{}, fmt.Errorf("AGENT_HOST_INSTANCE_ID must be 1-63 letters, digits, dots, underscores, or hyphens")
+	if !instanceIDPattern.MatchString(instanceID) {
+		return Config{}, fmt.Errorf("AGENT_HOST_INSTANCE_ID must be a 1-63 character lowercase DNS label")
 	}
 	codexModels, err := parseModelList(os.Getenv("CODEX_ALLOWED_MODELS"))
 	if err != nil {

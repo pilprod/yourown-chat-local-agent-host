@@ -12,11 +12,12 @@ import (
 )
 
 var forbiddenNativeEnvironment = map[string]string{
-	"AGENT_HOST_BEARER_TOKEN": "use AGENT_HOST_BEARER_TOKEN_FILE instead of a raw host credential",
-	"BRIDGE_BEARER_TOKEN":     "use AGENT_HOST_BEARER_TOKEN_FILE instead of a raw host credential",
-	"OPENAI_API_KEY":          "provider authentication belongs to the installed Codex client",
-	"ANTHROPIC_API_KEY":       "provider authentication belongs to the installed Claude client",
-	"CLAUDE_CODE_OAUTH_TOKEN": "provider authentication belongs to the installed Claude client",
+	"AGENT_HOST_BEARER_TOKEN":    "use AGENT_HOST_BEARER_TOKEN_FILE instead of a raw host credential",
+	"AGENT_HOST_CONNECTOR_TOKEN": "use AGENT_HOST_CONNECTOR_TOKEN_FILE instead of a raw connector credential",
+	"BRIDGE_BEARER_TOKEN":        "use AGENT_HOST_BEARER_TOKEN_FILE instead of a raw host credential",
+	"OPENAI_API_KEY":             "provider authentication belongs to the installed Codex client",
+	"ANTHROPIC_API_KEY":          "provider authentication belongs to the installed Claude client",
+	"CLAUDE_CODE_OAUTH_TOKEN":    "provider authentication belongs to the installed Claude client",
 }
 
 var reservedNativeEnvironment = map[string]struct{}{
@@ -237,8 +238,12 @@ func nativeEnvironment(config NativeConfig) ([]string, error) {
 		if _, reserved := reservedNativeEnvironment[canonicalName]; reserved {
 			return nil, fmt.Errorf("native runner environment variable %q is managed by the runner", name)
 		}
-		if canonicalName == "AGENT_HOST_BEARER_TOKEN_FILE" || canonicalName == "BRIDGE_BEARER_TOKEN_FILE" {
-			value, err = canonicalSecureRegularFile(value, "native Bearer token file", true)
+		if canonicalName == "AGENT_HOST_BEARER_TOKEN_FILE" || canonicalName == "BRIDGE_BEARER_TOKEN_FILE" || canonicalName == "AGENT_HOST_CONNECTOR_TOKEN_FILE" {
+			label := "native Bearer token file"
+			if canonicalName == "AGENT_HOST_CONNECTOR_TOKEN_FILE" {
+				label = "native connector token file"
+			}
+			value, err = canonicalSecureRegularFile(value, label, true)
 			if err != nil {
 				return nil, err
 			}

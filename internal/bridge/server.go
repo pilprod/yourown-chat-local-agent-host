@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"iter"
 	"net/http"
+	"slices"
 	"strings"
 
 	legacya2a "github.com/a2aproject/a2a-go/a2a"
@@ -16,7 +17,9 @@ import (
 )
 
 type Server struct {
-	handler http.Handler
+	networkHandler  http.Handler
+	internalHandler http.Handler
+	runtimes        []string
 }
 
 const (
@@ -56,6 +59,7 @@ func NewServer(cfg Config) (*Server, error) {
 
 func newServerWithAdapters(cfg Config, store *sessionStore, adapters map[string]AgentAdapter) *Server {
 	mux := http.NewServeMux()
+	runtimes := make([]string, 0, len(adapters))
 	limiter := make(chan struct{}, maxConcurrentTurns)
 	instanceID := cfg.InstanceID
 	if instanceID == "" {
@@ -68,6 +72,7 @@ func newServerWithAdapters(cfg Config, store *sessionStore, adapters map[string]
 	})
 
 	for name, adapter := range adapters {
+		runtimes = append(runtimes, name)
 		catalog := executionCatalog{}
 		if provider, ok := adapter.(executionCatalogProvider); ok {
 			catalog = provider.ExecutionCatalog()
@@ -89,7 +94,13 @@ func newServerWithAdapters(cfg Config, store *sessionStore, adapters map[string]
 		mux.Handle(v1Prefix+a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(v1Card))
 	}
 
-	return &Server{handler: withRequestBodyLimit(withBearerToken(mux, cfg.BearerToken))}
+	slices.Sort(runtimes)
+	internalHandler := withRequestBodyLimit(mux)
+	return &Server{
+		networkHandler:  withBearerToken(internalHandler, cfg.BearerToken),
+		internalHandler: internalHandler,
+		runtimes:        runtimes,
+	}
 }
 
 // v1Executor adds the initial Task required by the v1 server before forwarding
@@ -115,7 +126,20 @@ func (e *v1Executor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContex
 }
 
 func (s *Server) Handler() http.Handler {
-	return s.handler
+	return s.networkHandler
+}
+
+// InternalHandler returns the in-process bridge handler below network Bearer
+// authentication. It is only for trusted process-local transports and must
+// never be assigned to an HTTP server or listener.
+func (s *Server) InternalHandler() http.Handler {
+	return s.internalHandler
+}
+
+// AvailableRuntimes returns a sorted copy of the runtimes discovered during
+// startup. Mutating the returned slice cannot change the server.
+func (s *Server) AvailableRuntimes() []string {
+	return slices.Clone(s.runtimes)
 }
 
 func legacyAgentCard(name, instanceID, invokeURL string, catalog executionCatalog) *legacya2a.AgentCard {

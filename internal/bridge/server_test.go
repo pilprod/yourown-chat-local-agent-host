@@ -147,6 +147,40 @@ func TestA2ASessionContinuity(t *testing.T) {
 	}
 }
 
+func TestInternalHandlerBypassesOnlyNetworkBearerAndRuntimeListIsImmutable(t *testing.T) {
+	store, err := loadSessionStore(filepath.Join(t.TempDir(), "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := newServerWithAdapters(
+		Config{PublicBaseURL: "http://bridge.test", BearerToken: "network-only-secret", TurnTimeout: time.Minute},
+		store,
+		map[string]AgentAdapter{"codex": &fakeAdapter{}, "claude": &fakeAdapter{}},
+	)
+
+	request := httptest.NewRequest(http.MethodGet, "/codex/v1/.well-known/agent-card.json", nil)
+	networkResponse := httptest.NewRecorder()
+	server.Handler().ServeHTTP(networkResponse, request)
+	if networkResponse.Code != http.StatusUnauthorized {
+		t.Fatalf("network handler status = %d, want 401", networkResponse.Code)
+	}
+
+	internalResponse := httptest.NewRecorder()
+	server.InternalHandler().ServeHTTP(internalResponse, request.Clone(request.Context()))
+	if internalResponse.Code != http.StatusOK {
+		t.Fatalf("internal handler status = %d, want 200", internalResponse.Code)
+	}
+
+	runtimes := server.AvailableRuntimes()
+	if got := strings.Join(runtimes, ","); got != "claude,codex" {
+		t.Fatalf("available runtimes = %q", got)
+	}
+	runtimes[0] = "mutated"
+	if got := strings.Join(server.AvailableRuntimes(), ","); got != "claude,codex" {
+		t.Fatalf("server runtimes changed through returned slice: %q", got)
+	}
+}
+
 func TestA2AExecutionProfileIsPinnedAndReturned(t *testing.T) {
 	adapter := &fakeAdapter{}
 	store, err := loadSessionStore(filepath.Join(t.TempDir(), "sessions.json"))
