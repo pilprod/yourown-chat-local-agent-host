@@ -9,13 +9,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 )
 
 type codexAdapter struct {
 	binary    string
 	workspace string
 	sandbox   string
+	catalog   executionCatalog
 }
 
 func newCodexAdapter(cfg Config) (*codexAdapter, error) {
@@ -23,10 +26,12 @@ func newCodexAdapter(cfg Config) (*codexAdapter, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &codexAdapter{binary: binary, workspace: cfg.Workspace, sandbox: cfg.CodexSandbox}, nil
+	adapter := &codexAdapter{binary: binary, workspace: cfg.Workspace, sandbox: cfg.CodexSandbox}
+	adapter.catalog = loadCodexCatalog(binary, cfg.Workspace, cfg.CodexAllowedModels)
+	return adapter, nil
 }
 
-func (a *codexAdapter) Run(ctx context.Context, previousSessionID, prompt string) (string, string, error) {
+func (a *codexAdapter) Run(ctx context.Context, previousSessionID, prompt string, options executionOptions) (string, string, error) {
 	output, err := os.CreateTemp("", "local-agent-host-codex-*.txt")
 	if err != nil {
 		return "", "", fmt.Errorf("create Codex output file: %w", err)
@@ -37,7 +42,7 @@ func (a *codexAdapter) Run(ctx context.Context, previousSessionID, prompt string
 	}
 	defer os.Remove(outputPath)
 
-	args := a.args(previousSessionID, outputPath)
+	args := a.args(previousSessionID, outputPath, options)
 	result, err := runProcess(ctx, a.binary, args, a.workspace, prompt)
 	sessionID := previousSessionID
 	var parseErr error
@@ -77,12 +82,14 @@ func readFileLimited(path string, limit int) ([]byte, error) {
 	return data, nil
 }
 
-func (a *codexAdapter) args(previousSessionID, outputPath string) []string {
+func (a *codexAdapter) args(previousSessionID, outputPath string, options executionOptions) []string {
 	if previousSessionID != "" {
-		return []string{"exec", "resume", "--json", "--output-last-message", outputPath, previousSessionID, "-"}
+		args := appendCodexExecutionOptions([]string{"exec", "resume"}, options)
+		return append(args, "--json", "--output-last-message", outputPath, previousSessionID, "-")
 	}
 
-	args := []string{"exec", "--json", "--color", "never"}
+	args := appendCodexExecutionOptions([]string{"exec"}, options)
+	args = append(args, "--json", "--color", "never")
 	if a.sandbox == "workspace-write" {
 		// --approve-for-me already selects the workspace-write sandbox and is
 		// mutually exclusive with an explicit --sandbox in current Codex CLI.
@@ -91,6 +98,69 @@ func (a *codexAdapter) args(previousSessionID, outputPath string) []string {
 		args = append(args, "--sandbox", a.sandbox)
 	}
 	return append(args, "--output-last-message", outputPath, "-")
+}
+
+func appendCodexExecutionOptions(args []string, options executionOptions) []string {
+	if options.Model != "" {
+		args = append(args, "--model", options.Model)
+	}
+	if options.Effort != "" {
+		args = append(args, "--config", fmt.Sprintf("model_reasoning_effort=%q", options.Effort))
+	}
+	switch options.Speed {
+	case "standard":
+		args = append(args, "--config", `service_tier="default"`, "--disable", "fast_mode")
+	case "fast":
+		args = append(args, "--config", `service_tier="fast"`, "--enable", "fast_mode")
+	}
+	return args
+}
+
+func (a *codexAdapter) ExecutionCatalog() executionCatalog {
+	return a.catalog
+}
+
+func loadCodexCatalog(binary, workspace string, allowed []string) executionCatalog {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	result, err := runProcess(ctx, binary, []string{"debug", "models", "--bundled"}, workspace, "")
+	if err != nil {
+		return filterCatalog(executionCatalog{}, allowed,
+			[]string{"low", "medium", "high", "xhigh", "max", "ultra"},
+			[]string{"standard"})
+	}
+	var document struct {
+		Models []struct {
+			Slug                     string `json:"slug"`
+			Visibility               string `json:"visibility"`
+			SupportedReasoningLevels []struct {
+				Effort string `json:"effort"`
+			} `json:"supported_reasoning_levels"`
+			AdditionalSpeedTiers []string `json:"additional_speed_tiers"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(result.Stdout, &document); err != nil {
+		return filterCatalog(executionCatalog{}, allowed,
+			[]string{"low", "medium", "high", "xhigh", "max", "ultra"},
+			[]string{"standard"})
+	}
+	catalog := executionCatalog{}
+	for _, model := range document.Models {
+		if model.Slug == "" || (model.Visibility != "" && model.Visibility != "list") {
+			continue
+		}
+		profile := modelProfile{Model: model.Slug, Speeds: []string{"standard"}}
+		for _, level := range model.SupportedReasoningLevels {
+			profile.Efforts = append(profile.Efforts, level.Effort)
+		}
+		if slices.Contains(model.AdditionalSpeedTiers, "fast") {
+			profile.Speeds = append(profile.Speeds, "fast")
+		}
+		catalog.Profiles = append(catalog.Profiles, profile)
+	}
+	return filterCatalog(catalog, allowed,
+		[]string{"low", "medium", "high", "xhigh", "max", "ultra"},
+		[]string{"standard"})
 }
 
 func parseCodexSessionID(data []byte) (string, error) {

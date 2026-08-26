@@ -33,3 +33,58 @@ func TestReadFileLimitedRejectsLargeResponse(t *testing.T) {
 		t.Fatal("expected oversized response to be rejected")
 	}
 }
+
+func TestRunProcessWithUnsetEnvRemovesOnlySelectedVariables(t *testing.T) {
+	directory := t.TempDir()
+	script := filepath.Join(directory, "inspect-environment")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s|%s' \"${REMOVE_FROM_CHILD-unset}\" \"${KEEP_IN_CHILD-unset}\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REMOVE_FROM_CHILD", "remove-me")
+	t.Setenv("KEEP_IN_CHILD", "keep-me")
+	result, err := runProcessWithUnsetEnv(context.Background(), script, nil, directory, "", []string{"REMOVE_FROM_CHILD"})
+	if err != nil {
+		t.Fatalf("runProcessWithUnsetEnv error = %v", err)
+	}
+	if got, want := string(result.Stdout), "unset|keep-me"; got != want {
+		t.Fatalf("stdout = %q, want %q", got, want)
+	}
+}
+
+func TestRunProcessPreservesEnvironmentByDefault(t *testing.T) {
+	directory := t.TempDir()
+	script := filepath.Join(directory, "inspect-environment")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s' \"${PRESERVE_IN_CHILD-unset}\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PRESERVE_IN_CHILD", "present")
+	result, err := runProcess(context.Background(), script, nil, directory, "")
+	if err != nil {
+		t.Fatalf("runProcess error = %v", err)
+	}
+	if got, want := string(result.Stdout), "present"; got != want {
+		t.Fatalf("stdout = %q, want %q", got, want)
+	}
+}
+
+func TestRunProcessNeverExposesAgentHostSecrets(t *testing.T) {
+	directory := t.TempDir()
+	script := filepath.Join(directory, "inspect-environment")
+	source := "#!/bin/sh\n" +
+		"if [ -n \"${AGENT_HOST_BEARER_TOKEN+x}\" ] || [ -n \"${AGENT_HOST_BEARER_TOKEN_FILE+x}\" ] || " +
+		"[ -n \"${BRIDGE_BEARER_TOKEN+x}\" ] || [ -n \"${BRIDGE_BEARER_TOKEN_FILE+x}\" ]; then exit 9; fi\n" +
+		"printf clean\n"
+	if err := os.WriteFile(script, []byte(source), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range hostSecretEnvironment {
+		t.Setenv(name, "must-not-reach-provider")
+	}
+	result, err := runProcess(context.Background(), script, nil, directory, "")
+	if err != nil {
+		t.Fatalf("runProcess error = %v", err)
+	}
+	if got := string(result.Stdout); got != "clean" {
+		t.Fatalf("stdout = %q", got)
+	}
+}

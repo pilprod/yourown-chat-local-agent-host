@@ -25,14 +25,16 @@ import (
 type fakeAdapter struct {
 	mu       sync.Mutex
 	previous []string
+	options  []executionOptions
 	calls    int
 }
 
-func (f *fakeAdapter) Run(_ context.Context, previousSessionID, prompt string) (string, string, error) {
+func (f *fakeAdapter) Run(_ context.Context, previousSessionID, prompt string, options executionOptions) (string, string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
 	f.previous = append(f.previous, previousSessionID)
+	f.options = append(f.options, options)
 	return "answer: " + prompt, "cli-session", nil
 }
 
@@ -40,6 +42,14 @@ func (f *fakeAdapter) callCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls
+}
+
+func (f *fakeAdapter) ExecutionCatalog() executionCatalog {
+	return executionCatalog{Profiles: []modelProfile{{
+		Model:   "gpt-test",
+		Efforts: []string{"low", "high"},
+		Speeds:  []string{"standard", "fast"},
+	}}}
 }
 
 type blockingAdapter struct {
@@ -52,7 +62,7 @@ type responseAdapter struct {
 	response string
 }
 
-func (a responseAdapter) Run(_ context.Context, _, _ string) (string, string, error) {
+func (a responseAdapter) Run(_ context.Context, _, _ string, _ executionOptions) (string, string, error) {
 	return a.response, "cli-session", nil
 }
 
@@ -64,7 +74,7 @@ type gateAdapter struct {
 	once    sync.Once
 }
 
-func (a *gateAdapter) Run(ctx context.Context, _, _ string) (string, string, error) {
+func (a *gateAdapter) Run(ctx context.Context, _, _ string, _ executionOptions) (string, string, error) {
 	a.mu.Lock()
 	a.calls++
 	a.mu.Unlock()
@@ -103,7 +113,7 @@ func (q *recordingQueue) WriteVersioned(_ context.Context, event a2a.Event, _ a2
 
 func (q *recordingQueue) Close() error { return nil }
 
-func (b *blockingAdapter) Run(ctx context.Context, _, _ string) (string, string, error) {
+func (b *blockingAdapter) Run(ctx context.Context, _, _ string, _ executionOptions) (string, string, error) {
 	b.once.Do(func() { close(b.started) })
 	<-ctx.Done()
 	close(b.canceled)
@@ -137,6 +147,123 @@ func TestA2ASessionContinuity(t *testing.T) {
 	}
 }
 
+func TestA2AExecutionProfileIsPinnedAndReturned(t *testing.T) {
+	adapter := &fakeAdapter{}
+	store, err := loadSessionStore(filepath.Join(t.TempDir(), "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := newServerWithAdapters(
+		Config{PublicBaseURL: "http://bridge.test", InstanceID: "slot-1", TurnTimeout: time.Minute},
+		store,
+		map[string]AgentAdapter{"codex": adapter},
+	)
+	client := newTestClient(t, server.Handler(), false)
+	contextID := "profile-context"
+
+	first := a2a.NewMessage(a2a.MessageRoleUser, a2a.TextPart{Text: "first"})
+	first.ID = "profile-message"
+	first.ContextID = contextID
+	firstParams := &a2a.MessageSendParams{
+		Message:  first,
+		Metadata: executionProfileMetadata(executionOptions{Model: "gpt-test", Effort: "high", Speed: "standard"}),
+	}
+	result, err := client.SendMessage(t.Context(), firstParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, ok := result.(*a2a.Task)
+	if !ok || task.Status.State != a2a.TaskStateCompleted || len(task.Artifacts) != 1 {
+		t.Fatalf("unexpected profiled result: %#v", result)
+	}
+	metadata, ok := task.Artifacts[0].Metadata[executionProfileExtensionURI].(map[string]any)
+	if !ok || metadata["model"] != "gpt-test" || metadata["effort"] != "high" || metadata["speed"] != "standard" {
+		t.Fatalf("effective execution profile = %#v", task.Artifacts[0].Metadata)
+	}
+
+	second := a2a.NewMessage(a2a.MessageRoleUser, a2a.TextPart{Text: "second"})
+	second.ID = "profile-message-2"
+	second.ContextID = contextID
+	result, err = client.SendMessage(t.Context(), &a2a.MessageSendParams{
+		Message:  second,
+		Metadata: executionProfileMetadata(executionOptions{Speed: "fast"}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task, ok = result.(*a2a.Task); !ok || task.Status.State != a2a.TaskStateCompleted {
+		t.Fatalf("unexpected second profiled result: %#v", result)
+	}
+
+	adapter.mu.Lock()
+	gotOptions := append([]executionOptions(nil), adapter.options...)
+	adapter.mu.Unlock()
+	wantOptions := []executionOptions{
+		{Model: "gpt-test", Effort: "high", Speed: "standard"},
+		{Model: "gpt-test", Effort: "high", Speed: "fast"},
+	}
+	if len(gotOptions) != len(wantOptions) || gotOptions[0] != wantOptions[0] || gotOptions[1] != wantOptions[1] {
+		t.Fatalf("adapter options = %#v, want %#v", gotOptions, wantOptions)
+	}
+
+	changedEffort := a2a.NewMessage(a2a.MessageRoleUser, a2a.TextPart{Text: "change effort"})
+	changedEffort.ID = "profile-message-3"
+	changedEffort.ContextID = contextID
+	result, err = client.SendMessage(t.Context(), &a2a.MessageSendParams{
+		Message:  changedEffort,
+		Metadata: executionProfileMetadata(executionOptions{Effort: "low"}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task, ok = result.(*a2a.Task); !ok || task.Status.State != a2a.TaskStateFailed {
+		t.Fatalf("effort change was not rejected: %#v", result)
+	}
+	if got := adapter.callCount(); got != 2 {
+		t.Fatalf("adapter calls after rejected effort change = %d, want 2", got)
+	}
+}
+
+func TestA2AIdempotencyIncludesExecutionProfile(t *testing.T) {
+	adapter := &fakeAdapter{}
+	store, err := loadSessionStore(filepath.Join(t.TempDir(), "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := newServerWithAdapters(Config{PublicBaseURL: "http://bridge.test", TurnTimeout: time.Minute}, store, map[string]AgentAdapter{"codex": adapter})
+	client := newTestClient(t, server.Handler(), false)
+	message := a2a.NewMessage(a2a.MessageRoleUser, a2a.TextPart{Text: "same prompt"})
+	message.ID = "same-message"
+	message.ContextID = "same-context"
+
+	for _, speed := range []string{"standard", "fast"} {
+		result, err := client.SendMessage(t.Context(), &a2a.MessageSendParams{
+			Message:  message,
+			Metadata: executionProfileMetadata(executionOptions{Model: "gpt-test", Effort: "high", Speed: speed}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		task, ok := result.(*a2a.Task)
+		if !ok {
+			t.Fatalf("unexpected result: %#v", result)
+		}
+		if speed == "standard" && task.Status.State != a2a.TaskStateCompleted {
+			t.Fatalf("initial request state = %s", task.Status.State)
+		}
+		if speed == "fast" && task.Status.State != a2a.TaskStateFailed {
+			t.Fatalf("profile conflict state = %s", task.Status.State)
+		}
+	}
+	if got := adapter.callCount(); got != 1 {
+		t.Fatalf("adapter calls = %d, want 1", got)
+	}
+}
+
+func executionProfileMetadata(options executionOptions) map[string]any {
+	return map[string]any{executionProfileExtensionURI: options.metadata()}
+}
+
 func TestA2AV1Invocation(t *testing.T) {
 	adapter := &fakeAdapter{}
 	store, err := loadSessionStore(filepath.Join(t.TempDir(), "sessions.json"))
@@ -155,7 +282,10 @@ func TestA2AV1Invocation(t *testing.T) {
 	message := a2av1.NewMessage(a2av1.MessageRoleUser, a2av1.NewTextPart("native v1"))
 	message.ID = "v1-message"
 	message.ContextID = "v1-context"
-	result, err := client.SendMessage(t.Context(), &a2av1.SendMessageRequest{Message: message})
+	result, err := client.SendMessage(t.Context(), &a2av1.SendMessageRequest{
+		Message:  message,
+		Metadata: executionProfileMetadata(executionOptions{Model: "gpt-test", Effort: "high", Speed: "fast"}),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,6 +295,10 @@ func TestA2AV1Invocation(t *testing.T) {
 	}
 	if len(task.Artifacts) != 1 || len(task.Artifacts[0].Parts) != 1 || task.Artifacts[0].Parts[0].Text() != "answer: native v1" {
 		t.Fatalf("unexpected v1 artifacts: %#v", task.Artifacts)
+	}
+	profile, ok := task.Artifacts[0].Metadata[executionProfileExtensionURI].(map[string]any)
+	if !ok || profile["model"] != "gpt-test" || profile["effort"] != "high" || profile["speed"] != "fast" {
+		t.Fatalf("unexpected v1 execution profile: %#v", task.Artifacts[0].Metadata)
 	}
 	if got := adapter.callCount(); got != 1 {
 		t.Fatalf("adapter calls = %d, want 1", got)
@@ -215,6 +349,17 @@ func TestA2AV1BearerAgentCard(t *testing.T) {
 	}
 	if _, ok := card.SecurityRequirements[0][schemeName]; !ok {
 		t.Fatalf("security requirements do not reference %q: %#v", schemeName, card.SecurityRequirements)
+	}
+	if len(card.Capabilities.Extensions) != 1 || card.Capabilities.Extensions[0].URI != executionProfileExtensionURI {
+		t.Fatalf("execution-profile extension = %#v", card.Capabilities.Extensions)
+	}
+	extensionParams := card.Capabilities.Extensions[0].Params
+	if extensionParams["instanceId"] != "local" || extensionParams["maxConcurrentTurns"] != float64(maxConcurrentTurns) {
+		t.Fatalf("execution-profile extension params = %#v", extensionParams)
+	}
+	profiles, ok := extensionParams["profiles"].([]any)
+	if !ok || len(profiles) != 1 {
+		t.Fatalf("execution-profile catalog = %#v", extensionParams["profiles"])
 	}
 }
 
@@ -303,7 +448,7 @@ func TestA2AInvocationIdempotencyAndConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	record, previousSessionID, started, err := reloaded.startInvocation("codex/"+message.ContextID+"/"+message.ID, promptDigest("same prompt"), "codex/"+message.ContextID)
+	record, previousSessionID, started, err := reloaded.startInvocation("codex/"+message.ContextID+"/"+message.ID, promptDigest("same prompt"), "codex/"+message.ContextID, executionOptions{})
 	if err != nil || started || record.Status != invocationCompleted || record.Response != "answer: same prompt" || record.SessionID != "cli-session" || previousSessionID != "cli-session" {
 		t.Fatalf("durable cached result: record=%#v previous=%q started=%v err=%v", record, previousSessionID, started, err)
 	}
@@ -482,7 +627,7 @@ func TestRunningInvocationBecomesUnknownAfterRestart(t *testing.T) {
 	}
 	key := "codex/message-id"
 	digest := promptDigest("prompt")
-	if _, _, started, err := store.startInvocation(key, digest, "codex/context"); err != nil || !started {
+	if _, _, started, err := store.startInvocation(key, digest, "codex/context", executionOptions{}); err != nil || !started {
 		t.Fatalf("start invocation: started=%v err=%v", started, err)
 	}
 
@@ -494,7 +639,7 @@ func TestRunningInvocationBecomesUnknownAfterRestart(t *testing.T) {
 	if !ok || record.Status != invocationUnknownOutcome || record.Error != unknownOutcomeMessage {
 		t.Fatalf("unexpected restarted record: %#v", record)
 	}
-	returned, _, started, err := reloaded.startInvocation(key, digest, "codex/context")
+	returned, _, started, err := reloaded.startInvocation(key, digest, "codex/context", executionOptions{})
 	if err != nil || started || returned.Status != invocationUnknownOutcome {
 		t.Fatalf("unknown invocation was not closed: record=%#v started=%v err=%v", returned, started, err)
 	}
@@ -509,7 +654,7 @@ func TestLegacySessionStateIsAcceptedAndProtected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, previous, started, err := store.startInvocation("codex/message", promptDigest("prompt"), "codex/context")
+	_, previous, started, err := store.startInvocation("codex/message", promptDigest("prompt"), "codex/context", executionOptions{})
 	if err != nil || !started || previous != "old-session" {
 		t.Fatalf("legacy session: previous=%q started=%v err=%v", previous, started, err)
 	}
@@ -683,8 +828,8 @@ func TestWorkspaceMustBeExistingDirectory(t *testing.T) {
 func TestCodexArgumentsRequireGitRepository(t *testing.T) {
 	adapter := &codexAdapter{sandbox: "workspace-write"}
 	for _, args := range [][]string{
-		adapter.args("", "/tmp/output"),
-		adapter.args("session", "/tmp/output"),
+		adapter.args("", "/tmp/output", executionOptions{}),
+		adapter.args("session", "/tmp/output", executionOptions{}),
 	} {
 		if strings.Contains(strings.Join(args, " "), "--skip-git-repo-check") {
 			t.Fatalf("unsafe Codex arguments: %#v", args)

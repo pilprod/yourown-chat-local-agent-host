@@ -1,7 +1,11 @@
 /bin/
 /dist/
+node_modules/
 *.log
 .env
+.env.*
+!.env.example
+.secrets/
 .DS_Store
 coverage.out
 /.local-agent-host/

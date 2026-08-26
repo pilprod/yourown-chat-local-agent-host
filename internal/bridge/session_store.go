@@ -30,6 +30,7 @@ const (
 
 type invocationRecord struct {
 	PromptDigest string           `json:"promptDigest"`
+	Options      executionOptions `json:"options,omitempty"`
 	Status       invocationStatus `json:"status"`
 	Response     string           `json:"response,omitempty"`
 	SessionID    string           `json:"sessionId,omitempty"`
@@ -39,9 +40,10 @@ type invocationRecord struct {
 }
 
 type persistedState struct {
-	Version     int                         `json:"version"`
-	Sessions    map[string]string           `json:"sessions"`
-	Invocations map[string]invocationRecord `json:"invocations"`
+	Version         int                         `json:"version"`
+	Sessions        map[string]string           `json:"sessions"`
+	SessionProfiles map[string]sessionProfile   `json:"sessionProfiles,omitempty"`
+	Invocations     map[string]invocationRecord `json:"invocations"`
 }
 
 type sessionStore struct {
@@ -54,9 +56,10 @@ func loadSessionStore(path string) (*sessionStore, error) {
 	store := &sessionStore{
 		path: path,
 		state: persistedState{
-			Version:     stateVersion,
-			Sessions:    map[string]string{},
-			Invocations: map[string]invocationRecord{},
+			Version:         stateVersion,
+			Sessions:        map[string]string{},
+			SessionProfiles: map[string]sessionProfile{},
+			Invocations:     map[string]invocationRecord{},
 		},
 	}
 	data, err := os.ReadFile(path)
@@ -75,7 +78,7 @@ func loadSessionStore(path string) (*sessionStore, error) {
 		return nil, err
 	}
 	store.state = state
-	if len(store.state.Sessions) > maxSessionRecords || len(store.state.Invocations) > maxInvocationRecords {
+	if sessionContextCount(store.state) > maxSessionRecords || len(store.state.Invocations) > maxInvocationRecords {
 		return nil, fmt.Errorf("agent host state exceeds the supported retention limits")
 	}
 
@@ -115,6 +118,9 @@ func decodeState(data []byte) (persistedState, error) {
 		if state.Sessions == nil {
 			state.Sessions = map[string]string{}
 		}
+		if state.SessionProfiles == nil {
+			state.SessionProfiles = map[string]sessionProfile{}
+		}
 		if state.Invocations == nil {
 			state.Invocations = map[string]invocationRecord{}
 		}
@@ -131,27 +137,48 @@ func decodeState(data []byte) (persistedState, error) {
 		sessions = map[string]string{}
 	}
 	return persistedState{
-		Version:     stateVersion,
-		Sessions:    sessions,
-		Invocations: map[string]invocationRecord{},
+		Version:         stateVersion,
+		Sessions:        sessions,
+		SessionProfiles: map[string]sessionProfile{},
+		Invocations:     map[string]invocationRecord{},
 	}, nil
+}
+
+func sessionContextCount(state persistedState) int {
+	keys := make(map[string]struct{}, len(state.Sessions)+len(state.SessionProfiles))
+	for key := range state.Sessions {
+		keys[key] = struct{}{}
+	}
+	for key := range state.SessionProfiles {
+		keys[key] = struct{}{}
+	}
+	return len(keys)
+}
+
+func (s *sessionStore) executionContext(sessionKey string) (sessionID string, profile sessionProfile, profileKnown bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	profile, profileKnown = s.state.SessionProfiles[sessionKey]
+	return s.state.Sessions[sessionKey], profile, profileKnown
 }
 
 // startInvocation durably reserves an incoming A2A message before a CLI is
 // started. The returned boolean is false when the stored terminal result must
 // be replayed instead. A digest mismatch is rejected without changing state.
-func (s *sessionStore) startInvocation(invocationKey, promptDigest, sessionKey string) (invocationRecord, string, bool, error) {
+func (s *sessionStore) startInvocation(invocationKey, requestDigest, sessionKey string, options executionOptions) (invocationRecord, string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	previousSessionID := s.state.Sessions[sessionKey]
 	if record, ok := s.state.Invocations[invocationKey]; ok {
-		if record.PromptDigest != promptDigest {
-			return invocationRecord{}, previousSessionID, false, fmt.Errorf("A2A message ID conflicts with a different prompt")
+		if record.PromptDigest != requestDigest || record.Options != options {
+			return invocationRecord{}, previousSessionID, false, fmt.Errorf("A2A message ID conflicts with a different prompt or execution options")
 		}
 		return record, previousSessionID, false, nil
 	}
-	if _, exists := s.state.Sessions[sessionKey]; !exists && len(s.state.Sessions) >= maxSessionRecords {
+	_, hasSession := s.state.Sessions[sessionKey]
+	_, hasProfile := s.state.SessionProfiles[sessionKey]
+	if !hasSession && !hasProfile && sessionContextCount(s.state) >= maxSessionRecords {
 		return invocationRecord{}, previousSessionID, false, fmt.Errorf("agent host session retention limit reached")
 	}
 
@@ -160,7 +187,8 @@ func (s *sessionStore) startInvocation(invocationKey, promptDigest, sessionKey s
 		return invocationRecord{}, previousSessionID, false, fmt.Errorf("agent host invocation retention limit reached")
 	}
 	record := invocationRecord{
-		PromptDigest: promptDigest,
+		PromptDigest: requestDigest,
+		Options:      options,
 		Status:       invocationRunning,
 		SessionKey:   sessionKey,
 		UpdatedAt:    time.Now().UnixNano(),
@@ -176,7 +204,7 @@ func (s *sessionStore) startInvocation(invocationKey, promptDigest, sessionKey s
 	return record, previousSessionID, true, nil
 }
 
-func (s *sessionStore) finishInvocation(invocationKey, sessionKey string, status invocationStatus, response, sessionID, errorMessage string) error {
+func (s *sessionStore) finishInvocation(invocationKey, sessionKey string, status invocationStatus, response, sessionID, errorMessage string, options executionOptions, pinProfile bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -187,13 +215,22 @@ func (s *sessionStore) finishInvocation(invocationKey, sessionKey string, status
 	if len(response) > maxResponseBytes {
 		return fmt.Errorf("agent response exceeds the persistence limit")
 	}
-	if status == invocationCompleted && sessionID != "" {
-		if _, exists := s.state.Sessions[sessionKey]; !exists && len(s.state.Sessions) >= maxSessionRecords {
+	if status == invocationCompleted && (sessionID != "" || pinProfile) {
+		_, hasSession := s.state.Sessions[sessionKey]
+		_, hasProfile := s.state.SessionProfiles[sessionKey]
+		if !hasSession && !hasProfile && sessionContextCount(s.state) >= maxSessionRecords {
 			return fmt.Errorf("agent host session retention limit reached")
+		}
+	}
+	profile := options.sessionProfile()
+	if status == invocationCompleted && pinProfile {
+		if existing, exists := s.state.SessionProfiles[sessionKey]; exists && existing != profile {
+			return fmt.Errorf("execution profile conflicts with the profile pinned to this context")
 		}
 	}
 	updated := previous
 	updated.Status = status
+	updated.Options = options
 	updated.Response = response
 	updated.SessionID = sessionID
 	updated.Error = errorMessage
@@ -202,8 +239,12 @@ func (s *sessionStore) finishInvocation(invocationKey, sessionKey string, status
 	s.state.Invocations[invocationKey] = updated
 
 	previousSessionID, hadPreviousSession := s.state.Sessions[sessionKey]
+	previousProfile, hadPreviousProfile := s.state.SessionProfiles[sessionKey]
 	if status == invocationCompleted && sessionID != "" {
 		s.state.Sessions[sessionKey] = sessionID
+	}
+	if status == invocationCompleted && pinProfile {
+		s.state.SessionProfiles[sessionKey] = profile
 	}
 	if err := s.persistLocked(); err != nil {
 		s.state.Invocations[invocationKey] = previous
@@ -212,6 +253,13 @@ func (s *sessionStore) finishInvocation(invocationKey, sessionKey string, status
 				s.state.Sessions[sessionKey] = previousSessionID
 			} else {
 				delete(s.state.Sessions, sessionKey)
+			}
+		}
+		if status == invocationCompleted && pinProfile {
+			if hadPreviousProfile {
+				s.state.SessionProfiles[sessionKey] = previousProfile
+			} else {
+				delete(s.state.SessionProfiles, sessionKey)
 			}
 		}
 		return err

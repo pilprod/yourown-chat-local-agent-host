@@ -19,6 +19,11 @@ advertised, and at least one supported client must be available.
 - Process-group cancellation for active local agent turns.
 - Existing ChatGPT/Codex and Claude subscription authentication; no provider
   API keys are accepted or stored.
+- Per-request model, reasoning effort, and speed selection through a declared
+  A2A extension, with model and effort pinned to the A2A context.
+- A multi-stage non-root Docker image with pinned Codex and Claude Code CLIs.
+- Stateful agent slots that can be scaled without sharing workspaces, sessions,
+  or CLI authentication volumes.
 - Loopback-only listener by default and Bearer authentication for remote use.
 - Legacy A2A v0.3 endpoints for existing integrations.
 
@@ -35,6 +40,49 @@ to it.
     macOS.
 - An existing workspace directory. Codex also requires the workspace to be a
   Git repository.
+- Docker with Compose v2 when using the containerized setup.
+
+## Run with Docker
+
+The image contains the Go host, Go/Node/Python build basics,
+`@openai/codex@0.149.1`, and `@anthropic-ai/claude-code@2.1.246`. It runs as an
+unprivileged user with a read-only root filesystem. The workspace, host state,
+Codex home, and Claude home are separate writable mounts. Derive a
+project-specific image when an agent needs extra tools such as Terraform,
+kubectl, cloud CLIs, or language SDKs.
+
+Create a private token file, copy the example environment, and set the absolute
+workspace path and public URL:
+
+```bash
+mkdir -m 700 .secrets
+openssl rand -hex 32 > .secrets/agent-host-token
+chmod 600 .secrets/agent-host-token
+cp .env.example .env.agent-01
+```
+
+Set `AGENT_HOST_BEARER_TOKEN_PATH` in `.env.agent-01` to the absolute token-file
+path. The workspace must be a dedicated clone or worktree for this slot. Log in
+once inside the persistent CLI volumes:
+
+```bash
+docker compose --env-file .env.agent-01 run --rm \
+  --entrypoint codex agent-host login --device-auth
+docker compose --env-file .env.agent-01 run --rm \
+  --entrypoint claude agent-host auth login
+```
+
+Then build and start the slot:
+
+```bash
+docker compose --env-file .env.agent-01 up --build --detach
+docker compose --env-file .env.agent-01 ps
+curl --fail http://127.0.0.1:8787/healthz
+```
+
+The login state is stored in slot-specific Docker volumes, not in the image.
+Do not mount a home directory, Docker socket, SSH directory, cloud credential
+directory, or shared repository collection into the container.
 
 ## Run locally
 
@@ -88,6 +136,39 @@ Legacy A2A v0.3 compatibility remains available at:
 
 New integrations should use the v1 endpoints.
 
+## Execution profile extension
+
+Each Agent Card declares
+`https://yourown.chat/a2a/extensions/execution-profile/v1` under
+`capabilities.extensions`. Its parameters contain the slot ID, concurrency
+limit, option scopes, and the model/effort/speed combinations exposed by that
+runtime. A caller selects a profile in the top-level `message/send` request
+metadata, not in message metadata:
+
+```json
+{
+  "metadata": {
+    "https://yourown.chat/a2a/extensions/execution-profile/v1": {
+      "model": "gpt-5.6-sol",
+      "effort": "high",
+      "speed": "fast"
+    }
+  }
+}
+```
+
+The first profiled request for a `contextId` must include `model`. The selected
+model and effort are then fixed for that context; use a new context to change
+either. Speed is a turn-level option and may change on later requests by
+submitting only `speed`. The result artifact repeats the effective profile in
+its metadata under the same extension URI.
+
+Codex options map to `--model`, `model_reasoning_effort`, and the standard or
+fast service tier. Claude options map to `--model`, `--effort`, and Fast Mode.
+The Agent Card is authoritative because provider/account availability can
+differ. Codex model allowlists are optional; Claude defaults to
+`opus,sonnet,haiku`.
+
 ## Configuration
 
 `AGENT_HOST_*` variables are the canonical configuration interface. The old
@@ -99,13 +180,17 @@ when both are set.
 | `AGENT_HOST_LISTEN` | `BRIDGE_LISTEN` | `127.0.0.1:8787` | HTTP listener in `host:port` form. |
 | `AGENT_HOST_PUBLIC_BASE_URL` | `BRIDGE_PUBLIC_BASE_URL` | `http://<listen>` | Absolute base URL written into Agent Cards. |
 | `AGENT_HOST_BEARER_TOKEN` | `BRIDGE_BEARER_TOKEN` | unset | Bearer secret; when set, it must contain at least 32 bytes. |
+| `AGENT_HOST_BEARER_TOKEN_FILE` | `BRIDGE_BEARER_TOKEN_FILE` | unset | Read the Bearer secret from a file; mutually exclusive with the token variable. |
+| `AGENT_HOST_INSTANCE_ID` | none | `local` | Stable 1-63 character ID advertised by this stateful agent slot. |
 | `AGENT_HOST_WORKSPACE` | `BRIDGE_WORKSPACE` | current directory | Fixed workspace boundary, resolved once at startup. |
 | `AGENT_HOST_STATE_FILE` | `BRIDGE_STATE_FILE` | user cache directory | Persistent session and idempotency state file. |
 | `AGENT_HOST_TURN_TIMEOUT` | `BRIDGE_TURN_TIMEOUT` | `30m` | Positive Go duration for one local-agent turn. |
 | `CODEX_BIN` | none | auto-discovered | Explicit Codex executable path or command. |
 | `CODEX_SANDBOX` | none | `workspace-write` | Codex sandbox mode. |
+| `CODEX_ALLOWED_MODELS` | none | CLI catalog | Optional comma-separated model allowlist advertised in the Agent Card. |
 | `CLAUDE_BIN` | none | auto-discovered | Explicit Claude Code executable path or command. |
 | `CLAUDE_PERMISSION_MODE` | none | `dontAsk` | Claude Code permission mode. |
+| `CLAUDE_ALLOWED_MODELS` | none | `opus,sonnet,haiku` | Comma-separated model allowlist advertised in the Agent Card. |
 
 By default, state is stored in the platform user-cache directory under
 `yourown-chat-local-agent-host/sessions.json`. If the former
@@ -172,10 +257,11 @@ share it.
 ## Durable retries and cancellation
 
 Before starting a CLI process, the host writes a durable reservation for
-`<runtime>/<contextId>/<messageId>`. Repeating the same message ID and prompt
-inside that context returns the cached terminal result without starting another
-process. Reusing an ID with a different prompt in the same context is rejected
-as a conflict; the same message ID in a different context is independent.
+`<runtime>/<contextId>/<messageId>`. Repeating the same message ID, prompt, and
+requested execution profile inside that context returns the cached terminal
+result without starting another process. Reusing an ID with a different prompt
+or profile in the same context is rejected as a conflict; the same message ID
+in a different context is independent.
 
 Requests are limited to 2 MiB, prompt text to 1 MiB, persisted responses to
 256 KiB, and retained sessions and invocation records to 256 each. The MVP runs
@@ -189,6 +275,30 @@ another attempt is safe.
 
 Canceling an A2A task terminates the active CLI process group. The canceled
 message remains a cached terminal result and is not executed again on retry.
+
+## Scale agent slots
+
+One process intentionally executes only one turn at a time. Scale capacity by
+running additional stateful slots, not by applying `docker compose up --scale`
+to one service definition. Every slot needs a unique:
+
+- `COMPOSE_PROJECT_NAME`, `AGENT_HOST_INSTANCE_ID`, host port, and public URL;
+- standalone clone or complete container-visible Git worktree topology;
+- host-state, Codex-home, and Claude-home volume.
+
+Create `.env.agent-02` from the example with those values changed, then run:
+
+```bash
+docker compose --env-file .env.agent-01 up --detach
+docker compose --env-file .env.agent-02 up --detach
+```
+
+Register each slot URL as a distinct kagent external/remote agent. Routing must
+keep an A2A `contextId`, follow-up turns, and cancellation on its owning slot.
+Do not place these containers behind a stateless round-robin Service: the MVP
+uses local durable JSON state and a slot-local workspace. A future shared
+gateway can add context ownership, transactional state, leases, and fencing
+before load-balanced replicas are safe.
 
 ## Development
 

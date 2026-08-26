@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -20,7 +21,7 @@ func writeFakeClaude(t *testing.T, script string) string {
 func TestClaudeRunIgnoresTrailingNoticeAfterJSON(t *testing.T) {
 	binary := writeFakeClaude(t, `printf '{"result":"KAGENT_CLAUDE_OK","session_id":"11111111-1111-4111-8111-111111111111","is_error":false}\nClaude Code update available\n'`)
 	adapter := &claudeAdapter{binary: binary, workspace: t.TempDir(), permissionMode: "dontAsk"}
-	answer, sessionID, err := adapter.Run(context.Background(), "", "ping")
+	answer, sessionID, err := adapter.Run(context.Background(), "", "ping", executionOptions{})
 	if err != nil {
 		t.Fatalf("Run error = %v", err)
 	}
@@ -35,7 +36,7 @@ func TestClaudeRunIgnoresTrailingNoticeAfterJSON(t *testing.T) {
 func TestClaudeRunIgnoresLeadingNoticeBeforeJSON(t *testing.T) {
 	binary := writeFakeClaude(t, `printf 'Checking for updates\n{"result":"OK","session_id":"11111111-1111-4111-8111-111111111111","is_error":false}\n'`)
 	adapter := &claudeAdapter{binary: binary, workspace: t.TempDir(), permissionMode: "dontAsk"}
-	answer, _, err := adapter.Run(context.Background(), "", "ping")
+	answer, _, err := adapter.Run(context.Background(), "", "ping", executionOptions{})
 	if err != nil {
 		t.Fatalf("Run error = %v", err)
 	}
@@ -47,7 +48,92 @@ func TestClaudeRunIgnoresLeadingNoticeBeforeJSON(t *testing.T) {
 func TestClaudeRunParseErrorIncludesStdout(t *testing.T) {
 	binary := writeFakeClaude(t, `printf 'not json at all\n'`)
 	adapter := &claudeAdapter{binary: binary, workspace: t.TempDir(), permissionMode: "dontAsk"}
-	if _, _, err := adapter.Run(context.Background(), "", "ping"); err == nil || !strings.Contains(err.Error(), "not json at all") {
+	if _, _, err := adapter.Run(context.Background(), "", "ping", executionOptions{}); err == nil || !strings.Contains(err.Error(), "not json at all") {
 		t.Fatalf("Run error = %v, want stdout diagnostic", err)
+	}
+}
+
+func TestClaudeArgumentsIncludeExecutionOptions(t *testing.T) {
+	adapter := &claudeAdapter{permissionMode: "dontAsk"}
+	tests := []struct {
+		name      string
+		resume    bool
+		options   executionOptions
+		expected  []string
+		sessionID string
+	}{
+		{
+			name:      "new fast session",
+			sessionID: "11111111-1111-4111-8111-111111111111",
+			options:   executionOptions{Model: "opus", Effort: "high", Speed: "fast"},
+			expected: []string{
+				"-p", "--output-format", "json", "--permission-mode", "dontAsk", "--no-chrome",
+				"--model", "opus", "--effort", "high", "--settings", `{"fastMode":true}`,
+				"--session-id", "11111111-1111-4111-8111-111111111111",
+			},
+		},
+		{
+			name:      "resumed standard session",
+			resume:    true,
+			sessionID: "22222222-2222-4222-8222-222222222222",
+			options:   executionOptions{Model: "sonnet", Effort: "low", Speed: "standard"},
+			expected: []string{
+				"-p", "--output-format", "json", "--permission-mode", "dontAsk", "--no-chrome",
+				"--model", "sonnet", "--effort", "low", "--settings", `{"fastMode":false}`,
+				"--resume", "22222222-2222-4222-8222-222222222222",
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := adapter.args(test.sessionID, test.resume, test.options); !reflect.DeepEqual(got, test.expected) {
+				t.Fatalf("args = %#v, want %#v", got, test.expected)
+			}
+		})
+	}
+}
+
+func TestClaudeRunSanitizesExplicitExecutionOptionEnvironment(t *testing.T) {
+	t.Setenv(claudeEffortEnvironment, "low")
+	t.Setenv(claudeDisableFastModeEnv, "1")
+	binary := writeFakeClaude(t, `
+if [ "${CLAUDE_CODE_EFFORT_LEVEL+set}" = set ] || [ "${CLAUDE_CODE_DISABLE_FAST_MODE+set}" = set ]; then
+  exit 9
+fi
+printf '{"result":"OK","session_id":"11111111-1111-4111-8111-111111111111","is_error":false}\n'
+`)
+	adapter := &claudeAdapter{binary: binary, workspace: t.TempDir(), permissionMode: "dontAsk"}
+	answer, _, err := adapter.Run(context.Background(), "", "ping", executionOptions{Effort: "high", Speed: "fast"})
+	if err != nil {
+		t.Fatalf("Run error = %v", err)
+	}
+	if answer != "OK" {
+		t.Fatalf("answer = %q", answer)
+	}
+}
+
+func TestClaudeExecutionCatalogFiltersAllowedModels(t *testing.T) {
+	binary := writeFakeClaude(t, `exit 0`)
+	adapter, err := newClaudeAdapter(Config{
+		ClaudeBinary:         binary,
+		Workspace:            t.TempDir(),
+		ClaudePermissionMode: "dontAsk",
+		ClaudeAllowedModels:  []string{"sonnet", "opus"},
+	})
+	if err != nil {
+		t.Fatalf("newClaudeAdapter error = %v", err)
+	}
+	catalog := adapter.ExecutionCatalog()
+	if got, want := len(catalog.Profiles), 2; got != want {
+		t.Fatalf("profile count = %d, want %d", got, want)
+	}
+	if catalog.Profiles[0].Model != "opus" || catalog.Profiles[1].Model != "sonnet" {
+		t.Fatalf("profiles = %#v", catalog.Profiles)
+	}
+	if !reflect.DeepEqual(catalog.Profiles[0].Speeds, []string{"fast", "standard"}) {
+		t.Fatalf("opus speeds = %#v", catalog.Profiles[0].Speeds)
+	}
+	if !reflect.DeepEqual(catalog.Profiles[1].Speeds, []string{"standard"}) {
+		t.Fatalf("sonnet speeds = %#v", catalog.Profiles[1].Speeds)
 	}
 }

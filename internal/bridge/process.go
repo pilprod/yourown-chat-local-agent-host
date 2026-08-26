@@ -10,6 +10,13 @@ import (
 
 const maxProcessOutputBytes = 8 << 20
 
+var hostSecretEnvironment = []string{
+	"AGENT_HOST_BEARER_TOKEN",
+	"AGENT_HOST_BEARER_TOKEN_FILE",
+	"BRIDGE_BEARER_TOKEN",
+	"BRIDGE_BEARER_TOKEN_FILE",
+}
+
 type processResult struct {
 	Stdout []byte
 	Stderr []byte
@@ -37,10 +44,17 @@ func (b *cappedBuffer) Write(data []byte) (int, error) {
 }
 
 func runProcess(ctx context.Context, binary string, args []string, dir, stdin string) (processResult, error) {
+	return runProcessWithUnsetEnv(ctx, binary, args, dir, stdin, nil)
+}
+
+func runProcessWithUnsetEnv(ctx context.Context, binary string, args []string, dir, stdin string, unsetEnv []string) (processResult, error) {
 	cmd := exec.CommandContext(ctx, binary, args...)
 	configureCommandCancellation(cmd)
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(stdin)
+	blockedEnvironment := append([]string{}, hostSecretEnvironment...)
+	blockedEnvironment = append(blockedEnvironment, unsetEnv...)
+	cmd.Env = processEnvironmentWithout(cmd.Environ(), blockedEnvironment)
 	stdout := cappedBuffer{limit: maxProcessOutputBytes}
 	stderr := cappedBuffer{limit: maxProcessOutputBytes}
 	cmd.Stdout = &stdout
@@ -58,4 +72,20 @@ func runProcess(ctx context.Context, binary string, args []string, dir, stdin st
 		return processResult{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}, fmt.Errorf("client process output exceeded %d bytes", maxProcessOutputBytes)
 	}
 	return processResult{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}, nil
+}
+
+func processEnvironmentWithout(environment, unset []string) []string {
+	blocked := make(map[string]struct{}, len(unset))
+	for _, name := range unset {
+		blocked[name] = struct{}{}
+	}
+	filtered := make([]string, 0, len(environment))
+	for _, entry := range environment {
+		name, _, _ := strings.Cut(entry, "=")
+		if _, found := blocked[name]; found {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
 }

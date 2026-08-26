@@ -1,0 +1,66 @@
+services:
+  agent-host:
+    image: ghcr.io/pilprod/yourown-chat-local-agent-host:${IMAGE_TAG:-dev}
+    build:
+      context: .
+      args:
+        GO_VERSION: "1.26.6"
+        NODE_VERSION: "22"
+
+    restart: unless-stopped
+    read_only: true
+    user: "1000:1000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 1024
+    stop_grace_period: 45s
+
+    ports:
+      - "127.0.0.1:${AGENT_HOST_PORT:-8787}:8787"
+
+    environment:
+      AGENT_HOST_INSTANCE_ID: "${AGENT_HOST_INSTANCE_ID:?set a unique agent slot ID}"
+      AGENT_HOST_LISTEN: "0.0.0.0:8787"
+      AGENT_HOST_PUBLIC_BASE_URL: "${AGENT_HOST_PUBLIC_BASE_URL:?set the public or tunnel URL}"
+      AGENT_HOST_BEARER_TOKEN_FILE: "/run/secrets/agent-host-bearer-token"
+      AGENT_HOST_WORKSPACE: "/workspace"
+      AGENT_HOST_STATE_FILE: "/var/lib/local-agent-host/sessions.json"
+      AGENT_HOST_TURN_TIMEOUT: "${AGENT_HOST_TURN_TIMEOUT:-30m}"
+      CODEX_HOME: "/home/node/.codex"
+      CLAUDE_CONFIG_DIR: "/home/node/.claude"
+      CODEX_BIN: "/opt/agent-tools/node_modules/.bin/codex"
+      CODEX_ALLOWED_MODELS: "${CODEX_ALLOWED_MODELS:-}"
+      CODEX_SANDBOX: "${CODEX_SANDBOX:-workspace-write}"
+      CLAUDE_BIN: "/opt/agent-tools/node_modules/.bin/claude"
+      CLAUDE_ALLOWED_MODELS: "${CLAUDE_ALLOWED_MODELS:-opus,sonnet,haiku}"
+      CLAUDE_PERMISSION_MODE: "${CLAUDE_PERMISSION_MODE:-dontAsk}"
+      DISABLE_AUTOUPDATER: "1"
+
+    secrets:
+      - agent-host-bearer-token
+
+    volumes:
+      - type: bind
+        source: "${AGENT_WORKSPACE:?set an absolute path to a dedicated clone}"
+        target: /workspace
+      - agent-state:/var/lib/local-agent-host
+      - codex-home:/home/node/.codex
+      - claude-home:/home/node/.claude
+
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=512m
+      - /home/node/.cache:rw,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=256m
+
+secrets:
+  agent-host-bearer-token:
+    file: "${AGENT_HOST_BEARER_TOKEN_PATH:?set the path to a file containing at least 32 random printable characters}"
+
+volumes:
+  agent-state:
+    name: "yourown-chat-agent-${AGENT_HOST_INSTANCE_ID:?set a unique agent slot ID}-state"
+  codex-home:
+    name: "yourown-chat-agent-${AGENT_HOST_INSTANCE_ID:?set a unique agent slot ID}-codex-home"
+  claude-home:
+    name: "yourown-chat-agent-${AGENT_HOST_INSTANCE_ID:?set a unique agent slot ID}-claude-home"

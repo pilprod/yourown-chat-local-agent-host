@@ -2,10 +2,12 @@ package bridge
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -15,13 +17,16 @@ type Config struct {
 	ListenAddress        string
 	PublicBaseURL        string
 	BearerToken          string
+	InstanceID           string
 	Workspace            string
 	StateFile            string
 	TurnTimeout          time.Duration
 	CodexBinary          string
 	CodexSandbox         string
+	CodexAllowedModels   []string
 	ClaudeBinary         string
 	ClaudePermissionMode string
+	ClaudeAllowedModels  []string
 }
 
 func LoadConfig() (Config, error) {
@@ -48,7 +53,10 @@ func LoadConfig() (Config, error) {
 		return Config{}, fmt.Errorf("AGENT_HOST_TURN_TIMEOUT must be a positive Go duration")
 	}
 
-	token := rawEnvAlias("AGENT_HOST_BEARER_TOKEN", "BRIDGE_BEARER_TOKEN")
+	token, err := loadBearerToken()
+	if err != nil {
+		return Config{}, err
+	}
 	listen := envOrAlias("AGENT_HOST_LISTEN", "BRIDGE_LISTEN", "127.0.0.1:8787")
 	if err := validateListener(listen, token); err != nil {
 		return Config{}, err
@@ -58,18 +66,33 @@ func LoadConfig() (Config, error) {
 	if err := validatePublicEndpoint(publicURL, token); err != nil {
 		return Config{}, err
 	}
+	instanceID := envOr("AGENT_HOST_INSTANCE_ID", "local")
+	if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`).MatchString(instanceID) {
+		return Config{}, fmt.Errorf("AGENT_HOST_INSTANCE_ID must be 1-63 letters, digits, dots, underscores, or hyphens")
+	}
+	codexModels, err := parseModelList(os.Getenv("CODEX_ALLOWED_MODELS"))
+	if err != nil {
+		return Config{}, fmt.Errorf("CODEX_ALLOWED_MODELS: %w", err)
+	}
+	claudeModels, err := parseModelList(envOr("CLAUDE_ALLOWED_MODELS", "opus,sonnet,haiku"))
+	if err != nil {
+		return Config{}, fmt.Errorf("CLAUDE_ALLOWED_MODELS: %w", err)
+	}
 
 	return Config{
 		ListenAddress:        listen,
 		PublicBaseURL:        publicURL,
 		BearerToken:          token,
+		InstanceID:           instanceID,
 		Workspace:            workspace,
 		StateFile:            stateFile,
 		TurnTimeout:          timeout,
 		CodexBinary:          os.Getenv("CODEX_BIN"),
 		CodexSandbox:         envOr("CODEX_SANDBOX", "workspace-write"),
+		CodexAllowedModels:   codexModels,
 		ClaudeBinary:         os.Getenv("CLAUDE_BIN"),
 		ClaudePermissionMode: envOr("CLAUDE_PERMISSION_MODE", "dontAsk"),
+		ClaudeAllowedModels:  claudeModels,
 	}, nil
 }
 
@@ -166,4 +189,53 @@ func envOr(name, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func parseModelList(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	seen := map[string]struct{}{}
+	var models []string
+	for _, item := range strings.Split(raw, ",") {
+		model := strings.TrimSpace(item)
+		if !modelIDPattern.MatchString(model) {
+			return nil, fmt.Errorf("invalid model identifier %q", model)
+		}
+		if _, exists := seen[model]; exists {
+			continue
+		}
+		seen[model] = struct{}{}
+		models = append(models, model)
+	}
+	return models, nil
+}
+
+func loadBearerToken() (string, error) {
+	token := rawEnvAlias("AGENT_HOST_BEARER_TOKEN", "BRIDGE_BEARER_TOKEN")
+	path := strings.TrimSpace(rawEnvAlias("AGENT_HOST_BEARER_TOKEN_FILE", "BRIDGE_BEARER_TOKEN_FILE"))
+	if token != "" && path != "" {
+		return "", fmt.Errorf("set only one of AGENT_HOST_BEARER_TOKEN and AGENT_HOST_BEARER_TOKEN_FILE")
+	}
+	if path == "" {
+		return token, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("read AGENT_HOST_BEARER_TOKEN_FILE: %w", err)
+	}
+	defer file.Close()
+	const maxBearerTokenFileBytes = 64 << 10
+	data, err := io.ReadAll(io.LimitReader(file, maxBearerTokenFileBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read AGENT_HOST_BEARER_TOKEN_FILE: %w", err)
+	}
+	if len(data) > maxBearerTokenFileBytes {
+		return "", fmt.Errorf("AGENT_HOST_BEARER_TOKEN_FILE exceeds 64 KiB")
+	}
+	token = strings.TrimSpace(string(data))
+	if token == "" {
+		return "", fmt.Errorf("AGENT_HOST_BEARER_TOKEN_FILE is empty")
+	}
+	return token, nil
 }

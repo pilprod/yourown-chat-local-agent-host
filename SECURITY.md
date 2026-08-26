@@ -39,6 +39,8 @@ disclosure timeline with the reporter.
 - Always configure a unique `AGENT_HOST_BEARER_TOKEN` with at least 32 random
   bytes for remote use. Store it in a secret manager, never in source control or
   command history, and rotate it after suspected exposure.
+- Prefer `AGENT_HOST_BEARER_TOKEN_FILE` for container secret mounts. The host
+  removes all Agent Host token variables before starting Codex or Claude.
 - Use an HTTPS `AGENT_HOST_PUBLIC_BASE_URL` whose routing is restricted to the
   intended orchestrator. Apply identity-aware access and network policy in
   addition to the host's Bearer check.
@@ -51,6 +53,8 @@ disclosure timeline with the reporter.
   permissions before accepting remote tasks.
 - Treat the Agent Host state file as sensitive. It contains session identifiers
   and terminal invocation results and must remain owner-readable only.
+- Give every scaled slot a separate workspace, host-state volume, Codex home,
+  Claude home, public URL, and token. Do not use stateless round-robin routing.
 - Keep the host, Go toolchain, local clients, tunnel software, and operating
   system patched.
 
@@ -65,6 +69,13 @@ access than the operating-system account and client configuration already
 allow. It does, however, let an authorized remote caller exercise that access.
 Bearer authentication alone does not provide caller authorization, task-level
 policy, human approval, network isolation, or audit retention.
+
+Codex and Claude run under the same container identity as the host in the Docker
+MVP. They can read files available to that identity, including provider login
+volumes and mounted Docker secrets. Removing host-token variables from the CLI
+environment prevents accidental inheritance but is not a process-isolation
+boundary. Deploy a separate authentication proxy or stronger sandbox when the
+agent itself is not fully trusted.
 
 The fixed workspace prevents an A2A request from choosing an arbitrary working
 directory, but it is not a complete filesystem sandbox. Symlinks, invoked

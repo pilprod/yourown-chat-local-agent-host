@@ -57,6 +57,10 @@ func NewServer(cfg Config) (*Server, error) {
 func newServerWithAdapters(cfg Config, store *sessionStore, adapters map[string]AgentAdapter) *Server {
 	mux := http.NewServeMux()
 	limiter := make(chan struct{}, maxConcurrentTurns)
+	instanceID := cfg.InstanceID
+	if instanceID == "" {
+		instanceID = "local"
+	}
 	mux.HandleFunc("/healthz", func(writer http.ResponseWriter, _ *http.Request) {
 		writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		writer.WriteHeader(http.StatusOK)
@@ -64,19 +68,23 @@ func newServerWithAdapters(cfg Config, store *sessionStore, adapters map[string]
 	})
 
 	for name, adapter := range adapters {
-		executor := &agentExecutor{name: name, adapter: adapter, sessions: store, turnTimeout: cfg.TurnTimeout, limiter: limiter}
+		catalog := executionCatalog{}
+		if provider, ok := adapter.(executionCatalogProvider); ok {
+			catalog = provider.ExecutionCatalog()
+		}
+		executor := &agentExecutor{name: name, adapter: adapter, sessions: store, catalog: catalog, turnTimeout: cfg.TurnTimeout, limiter: limiter}
 		prefix := "/" + name
 
 		// Keep the original v0.3 endpoint for local compatibility while exposing
 		// a native A2A v1 endpoint for kagent RemoteAgent discovery.
 		legacyHandler := legacysrv.NewHandler(executor)
-		legacyCard := legacyAgentCard(name, cfg.PublicBaseURL+prefix+"/invoke")
+		legacyCard := legacyAgentCard(name, instanceID, cfg.PublicBaseURL+prefix+"/invoke", catalog)
 		mux.Handle(prefix+"/invoke", legacysrv.NewJSONRPCHandler(legacyHandler))
 		mux.Handle(prefix+legacysrv.WellKnownAgentCardPath, legacysrv.NewStaticAgentCardHandler(legacyCard))
 
 		v1Prefix := prefix + "/v1"
 		v1Handler := a2asrv.NewHandler(&v1Executor{AgentExecutor: a2av0.NewAgentExecutor(executor)})
-		v1Card := agentCardV1(name, cfg.PublicBaseURL+v1Prefix+"/invoke", cfg.BearerToken != "")
+		v1Card := agentCardV1(name, instanceID, cfg.PublicBaseURL+v1Prefix+"/invoke", cfg.BearerToken != "", catalog)
 		mux.Handle(v1Prefix+"/invoke", a2asrv.NewJSONRPCHandler(v1Handler))
 		mux.Handle(v1Prefix+a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(v1Card))
 	}
@@ -110,18 +118,26 @@ func (s *Server) Handler() http.Handler {
 	return s.handler
 }
 
-func legacyAgentCard(name, invokeURL string) *legacya2a.AgentCard {
+func legacyAgentCard(name, instanceID, invokeURL string, catalog executionCatalog) *legacya2a.AgentCard {
 	displayName := strings.ToUpper(name[:1]) + name[1:]
 	return &legacya2a.AgentCard{
-		Name:               displayName + " Local Agent",
+		Name:               fmt.Sprintf("%s Local Agent (%s)", displayName, instanceID),
 		Description:        fmt.Sprintf("Exposes the authenticated %s coding agent on the user's machine over A2A.", displayName),
 		URL:                invokeURL,
 		ProtocolVersion:    "0.3.0",
-		Version:            "0.1.0",
+		Version:            "0.3.0",
 		PreferredTransport: legacya2a.TransportProtocolJSONRPC,
 		DefaultInputModes:  []string{"text"},
 		DefaultOutputModes: []string{"text"},
-		Capabilities:       legacya2a.AgentCapabilities{Streaming: false, StateTransitionHistory: true},
+		Capabilities: legacya2a.AgentCapabilities{
+			Streaming:              false,
+			StateTransitionHistory: true,
+			Extensions: []legacya2a.AgentExtension{{
+				URI:         executionProfileExtensionURI,
+				Description: "Selects the model, context-pinned reasoning effort, and per-turn speed tier.",
+				Params:      catalog.extensionParams(instanceID, maxConcurrentTurns),
+			}},
+		},
 		Skills: []legacya2a.AgentSkill{{
 			ID:          name + "-workspace-agent",
 			Name:        displayName + " workspace agent",
@@ -132,16 +148,23 @@ func legacyAgentCard(name, invokeURL string) *legacya2a.AgentCard {
 	}
 }
 
-func agentCardV1(name, invokeURL string, bearerProtected bool) *a2a.AgentCard {
+func agentCardV1(name, instanceID, invokeURL string, bearerProtected bool, catalog executionCatalog) *a2a.AgentCard {
 	displayName := strings.ToUpper(name[:1]) + name[1:]
 	card := &a2a.AgentCard{
-		Name:        displayName + " Local Agent",
+		Name:        fmt.Sprintf("%s Local Agent (%s)", displayName, instanceID),
 		Description: fmt.Sprintf("Exposes the authenticated %s coding agent on the user's machine over A2A.", displayName),
-		Version:     "0.2.0",
+		Version:     "0.3.0",
 		SupportedInterfaces: []*a2a.AgentInterface{
 			a2a.NewAgentInterface(invokeURL, a2a.TransportProtocolJSONRPC),
 		},
-		Capabilities:       a2a.AgentCapabilities{Streaming: false},
+		Capabilities: a2a.AgentCapabilities{
+			Streaming: false,
+			Extensions: []a2a.AgentExtension{{
+				URI:         executionProfileExtensionURI,
+				Description: "Selects the model, context-pinned reasoning effort, and per-turn speed tier.",
+				Params:      catalog.extensionParams(instanceID, maxConcurrentTurns),
+			}},
+		},
 		DefaultInputModes:  []string{"text/plain"},
 		DefaultOutputModes: []string{"text/plain"},
 		Skills: []a2a.AgentSkill{{

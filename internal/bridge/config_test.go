@@ -123,6 +123,44 @@ func TestExternalEndpointRequiresHTTPSAndStrongToken(t *testing.T) {
 	}
 }
 
+func TestLoadBearerTokenFromFile(t *testing.T) {
+	for _, name := range []string{
+		"AGENT_HOST_BEARER_TOKEN",
+		"BRIDGE_BEARER_TOKEN",
+		"AGENT_HOST_BEARER_TOKEN_FILE",
+		"BRIDGE_BEARER_TOKEN_FILE",
+	} {
+		unsetEnvForTest(t, name)
+	}
+	path := filepath.Join(t.TempDir(), "bearer-token")
+	want := strings.Repeat("t", 32)
+	if err := os.WriteFile(path, []byte(want+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENT_HOST_BEARER_TOKEN_FILE", path)
+	got, err := loadBearerToken()
+	if err != nil || got != want {
+		t.Fatalf("loadBearerToken() = %q, %v", got, err)
+	}
+	t.Setenv("AGENT_HOST_BEARER_TOKEN", want)
+	if _, err := loadBearerToken(); err == nil {
+		t.Fatal("expected token and token-file conflict")
+	}
+}
+
+func TestParseModelList(t *testing.T) {
+	models, err := parseModelList("gpt-5.6-sol, gpt-5.6-sol,custom/model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(models, ","); got != "gpt-5.6-sol,custom/model" {
+		t.Fatalf("models = %q", got)
+	}
+	if _, err := parseModelList("model;command"); err == nil {
+		t.Fatal("expected unsafe model identifier to be rejected")
+	}
+}
+
 func unsetEnvForTest(t *testing.T, name string) {
 	t.Helper()
 	value, existed := os.LookupEnv(name)

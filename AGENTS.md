@@ -17,7 +17,13 @@ sessions. These instructions apply to the entire repository.
   process output unless an explicit, security-reviewed diagnostic mode is
   introduced.
 - Preserve durable idempotency and process-group cancellation semantics.
+- Include normalized request execution options in the idempotency identity.
+- Pin model and effort to an A2A `contextId`; keep speed as a per-turn option.
+- Advertise only validated model/effort/speed combinations in Agent Cards.
 - Protect persistent state and temporary files with owner-only permissions.
+- Never pass Agent Host Bearer-token variables to Codex or Claude processes.
+- Scale with isolated stateful slots. Never share a workspace, state file, or
+  CLI-auth home between running replicas.
 - Treat A2A v1 as the primary interface. Keep v0.3 behavior isolated as a
   compatibility surface.
 
@@ -27,6 +33,8 @@ sessions. These instructions apply to the entire repository.
 - Existing `BRIDGE_*` variables are compatibility aliases and must remain lower
   precedence than their corresponding canonical variables.
 - `CODEX_*` and `CLAUDE_*` variables configure their respective local clients.
+- `AGENT_HOST_INSTANCE_ID` identifies one stateful slot and must remain stable
+  for the lifetime of its state and CLI-auth volumes.
 - Update README configuration and endpoint tables whenever the public
   configuration or A2A surface changes.
 

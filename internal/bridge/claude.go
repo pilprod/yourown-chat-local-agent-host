@@ -18,26 +18,35 @@ type claudeAdapter struct {
 	binary         string
 	workspace      string
 	permissionMode string
+	catalog        executionCatalog
 }
+
+const (
+	claudeEffortEnvironment  = "CLAUDE_CODE_EFFORT_LEVEL"
+	claudeDisableFastModeEnv = "CLAUDE_CODE_DISABLE_FAST_MODE"
+)
 
 func newClaudeAdapter(cfg Config) (*claudeAdapter, error) {
 	binary, err := discoverClaude(cfg.ClaudeBinary)
 	if err != nil {
 		return nil, err
 	}
-	return &claudeAdapter{binary: binary, workspace: cfg.Workspace, permissionMode: cfg.ClaudePermissionMode}, nil
+	return &claudeAdapter{
+		binary:         binary,
+		workspace:      cfg.Workspace,
+		permissionMode: cfg.ClaudePermissionMode,
+		catalog:        loadClaudeCatalog(cfg.ClaudeAllowedModels),
+	}, nil
 }
 
-func (a *claudeAdapter) Run(ctx context.Context, previousSessionID, prompt string) (string, string, error) {
+func (a *claudeAdapter) Run(ctx context.Context, previousSessionID, prompt string, options executionOptions) (string, string, error) {
 	sessionID := previousSessionID
-	args := []string{"-p", "--output-format", "json", "--permission-mode", a.permissionMode, "--no-chrome"}
+	resume := sessionID != ""
 	if sessionID == "" {
 		sessionID = newUUID()
-		args = append(args, "--session-id", sessionID)
-	} else {
-		args = append(args, "--resume", sessionID)
 	}
-	result, err := runProcess(ctx, a.binary, args, a.workspace, prompt)
+	args := a.args(sessionID, resume, options)
+	result, err := runProcessWithUnsetEnv(ctx, a.binary, args, a.workspace, prompt, claudeUnsetEnvironment(options))
 	if err != nil {
 		return "", sessionID, err
 	}
@@ -65,6 +74,68 @@ func (a *claudeAdapter) Run(ctx context.Context, previousSessionID, prompt strin
 		return "", sessionID, fmt.Errorf("Claude returned an empty final response")
 	}
 	return strings.TrimSpace(response.Result), sessionID, nil
+}
+
+func (a *claudeAdapter) args(sessionID string, resume bool, options executionOptions) []string {
+	args := []string{"-p", "--output-format", "json", "--permission-mode", a.permissionMode, "--no-chrome"}
+	if options.Model != "" {
+		args = append(args, "--model", options.Model)
+	}
+	if options.Effort != "" {
+		args = append(args, "--effort", options.Effort)
+	}
+	switch options.Speed {
+	case "standard":
+		args = append(args, "--settings", `{"fastMode":false}`)
+	case "fast":
+		args = append(args, "--settings", `{"fastMode":true}`)
+	}
+	if resume {
+		return append(args, "--resume", sessionID)
+	}
+	return append(args, "--session-id", sessionID)
+}
+
+func claudeUnsetEnvironment(options executionOptions) []string {
+	var unset []string
+	if options.Effort != "" {
+		unset = append(unset, claudeEffortEnvironment)
+	}
+	if options.Speed != "" {
+		unset = append(unset, claudeDisableFastModeEnv)
+	}
+	return unset
+}
+
+func (a *claudeAdapter) ExecutionCatalog() executionCatalog {
+	return a.catalog
+}
+
+func loadClaudeCatalog(allowed []string) executionCatalog {
+	catalog := executionCatalog{Profiles: []modelProfile{
+		{
+			Model:   "fable",
+			Efforts: []string{"low", "medium", "high", "xhigh", "max"},
+			Speeds:  []string{"standard"},
+		},
+		{
+			Model:  "haiku",
+			Speeds: []string{"standard"},
+		},
+		{
+			Model:   "opus",
+			Efforts: []string{"low", "medium", "high", "xhigh", "max"},
+			Speeds:  []string{"standard", "fast"},
+		},
+		{
+			Model:   "sonnet",
+			Efforts: []string{"low", "medium", "high", "xhigh", "max"},
+			Speeds:  []string{"standard"},
+		},
+	}}
+	return filterCatalog(catalog, allowed,
+		[]string{"low", "medium", "high", "xhigh", "max"},
+		[]string{"standard"})
 }
 
 func discoverClaude(configured string) (string, error) {
