@@ -23,18 +23,20 @@ import (
 )
 
 type fakeAdapter struct {
-	mu       sync.Mutex
-	previous []string
-	options  []executionOptions
-	calls    int
+	mu           sync.Mutex
+	previous     []string
+	options      []executionOptions
+	instructions []invocationInstruction
+	calls        int
 }
 
-func (f *fakeAdapter) Run(_ context.Context, previousSessionID, prompt string, options executionOptions) (string, string, error) {
+func (f *fakeAdapter) Run(_ context.Context, previousSessionID, prompt string, options executionOptions, instruction invocationInstruction) (string, string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
 	f.previous = append(f.previous, previousSessionID)
 	f.options = append(f.options, options)
+	f.instructions = append(f.instructions, instruction)
 	return "answer: " + prompt, "cli-session", nil
 }
 
@@ -62,7 +64,7 @@ type responseAdapter struct {
 	response string
 }
 
-func (a responseAdapter) Run(_ context.Context, _, _ string, _ executionOptions) (string, string, error) {
+func (a responseAdapter) Run(_ context.Context, _, _ string, _ executionOptions, _ invocationInstruction) (string, string, error) {
 	return a.response, "cli-session", nil
 }
 
@@ -74,7 +76,7 @@ type gateAdapter struct {
 	once    sync.Once
 }
 
-func (a *gateAdapter) Run(ctx context.Context, _, _ string, _ executionOptions) (string, string, error) {
+func (a *gateAdapter) Run(ctx context.Context, _, _ string, _ executionOptions, _ invocationInstruction) (string, string, error) {
 	a.mu.Lock()
 	a.calls++
 	a.mu.Unlock()
@@ -113,7 +115,7 @@ func (q *recordingQueue) WriteVersioned(_ context.Context, event a2a.Event, _ a2
 
 func (q *recordingQueue) Close() error { return nil }
 
-func (b *blockingAdapter) Run(ctx context.Context, _, _ string, _ executionOptions) (string, string, error) {
+func (b *blockingAdapter) Run(ctx context.Context, _, _ string, _ executionOptions, _ invocationInstruction) (string, string, error) {
 	b.once.Do(func() { close(b.started) })
 	<-ctx.Done()
 	close(b.canceled)
@@ -862,8 +864,8 @@ func TestWorkspaceMustBeExistingDirectory(t *testing.T) {
 func TestCodexArgumentsRequireGitRepository(t *testing.T) {
 	adapter := &codexAdapter{sandbox: "workspace-write"}
 	for _, args := range [][]string{
-		adapter.args("", "/tmp/output", executionOptions{}),
-		adapter.args("session", "/tmp/output", executionOptions{}),
+		adapter.args("", "/tmp/output", executionOptions{}, invocationInstruction{}),
+		adapter.args("session", "/tmp/output", executionOptions{}, invocationInstruction{}),
 	} {
 		if strings.Contains(strings.Join(args, " "), "--skip-git-repo-check") {
 			t.Fatalf("unsafe Codex arguments: %#v", args)

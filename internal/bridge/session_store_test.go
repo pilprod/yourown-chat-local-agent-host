@@ -1,10 +1,12 @@
 package bridge
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -62,7 +64,7 @@ func TestSessionStorePersistsInvocationOptionsAndSessionProfile(t *testing.T) {
 	if record.Options != options {
 		t.Fatalf("invocation options = %#v, want %#v", record.Options, options)
 	}
-	if err := store.finishInvocation("codex/context/message", "codex/context", invocationCompleted, "answer", "cli-session", "", options, true); err != nil {
+	if err := store.finishInvocation("codex/context/message", "codex/context", invocationCompleted, "answer", "cli-session", "", options, true, externalProfilePin{}, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -70,8 +72,8 @@ func TestSessionStorePersistsInvocationOptionsAndSessionProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sessionID, profile, profileKnown := reloaded.executionContext("codex/context")
-	if sessionID != "cli-session" || !profileKnown || profile != options.sessionProfile() {
+	sessionID, profile, profileKnown, _, externalKnown := reloaded.executionContext("codex/context")
+	if sessionID != "cli-session" || !profileKnown || profile != options.sessionProfile() || externalKnown {
 		t.Fatalf("executionContext() session=%q profile=%#v known=%v", sessionID, profile, profileKnown)
 	}
 	persisted, ok := reloaded.invocation("codex/context/message")
@@ -80,10 +82,42 @@ func TestSessionStorePersistsInvocationOptionsAndSessionProfile(t *testing.T) {
 	}
 }
 
-func TestSessionStoreLoadsV2StateWithoutSessionProfiles(t *testing.T) {
+func TestSessionStorePersistsExternalProfilePinWithoutInstruction(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	store, err := loadSessionStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := testExternalProfile(strings.Repeat("a", 64), "sensitive higher-priority instruction")
+	pin := profile.pin()
+	if _, _, started, err := store.startInvocation("codex/context/message", "canonical-invocation-digest", "codex/context", executionOptions{}); err != nil || !started {
+		t.Fatalf("startInvocation() started=%v err=%v", started, err)
+	}
+	if err := store.finishInvocation("codex/context/message", "codex/context", invocationCompleted, "answer", "cli-session", "", executionOptions{}, false, pin, true); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(profile.Instruction)) {
+		t.Fatal("external instruction was persisted in local state")
+	}
+	reloaded, err := loadSessionStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionID, _, _, storedPin, known := reloaded.executionContext("codex/context")
+	if sessionID != "cli-session" || !known || storedPin != pin {
+		t.Fatalf("external execution context session=%q pin=%#v known=%v", sessionID, storedPin, known)
+	}
+}
+
+func TestSessionStoreMigratesV2StateWithoutSessionProfiles(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "state.json")
 	state := map[string]any{
-		"version": stateVersion,
+		"version": previousStateVersion,
 		"sessions": map[string]string{
 			"codex/legacy-context": "legacy-session",
 		},
@@ -107,8 +141,11 @@ func TestSessionStoreLoadsV2StateWithoutSessionProfiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sessionID, profile, profileKnown := store.executionContext("codex/legacy-context")
-	if sessionID != "legacy-session" || profileKnown || profile != (sessionProfile{}) {
+	if store.state.Version != stateVersion {
+		t.Fatalf("migrated state version = %d, want %d", store.state.Version, stateVersion)
+	}
+	sessionID, profile, profileKnown, _, externalKnown := store.executionContext("codex/legacy-context")
+	if sessionID != "legacy-session" || profileKnown || profile != (sessionProfile{}) || externalKnown {
 		t.Fatalf("legacy executionContext() session=%q profile=%#v known=%v", sessionID, profile, profileKnown)
 	}
 	record, previousSessionID, started, err := store.startInvocation(
@@ -154,7 +191,7 @@ func TestSessionStoreFinishRollsBackProfileOnPersistenceFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.path = filepath.Join(blocker, "state.json")
-	if err := store.finishInvocation("key", "codex/context", invocationCompleted, "answer", "cli-session", "", options, true); err == nil {
+	if err := store.finishInvocation("key", "codex/context", invocationCompleted, "answer", "cli-session", "", options, true, externalProfilePin{}, false); err == nil {
 		t.Fatal("expected persistence failure")
 	}
 
@@ -162,8 +199,8 @@ func TestSessionStoreFinishRollsBackProfileOnPersistenceFailure(t *testing.T) {
 	if !ok || record.Status != invocationRunning || record.Response != "" || record.SessionID != "" {
 		t.Fatalf("invocation rollback failed: %#v, exists=%v", record, ok)
 	}
-	sessionID, profile, profileKnown := store.executionContext("codex/context")
-	if sessionID != "" || profileKnown || profile != (sessionProfile{}) {
+	sessionID, profile, profileKnown, _, externalKnown := store.executionContext("codex/context")
+	if sessionID != "" || profileKnown || profile != (sessionProfile{}) || externalKnown {
 		t.Fatalf("execution context rollback failed: session=%q profile=%#v known=%v", sessionID, profile, profileKnown)
 	}
 }
@@ -177,11 +214,11 @@ func TestSessionStoreDoesNotPinProfileWhenDisabled(t *testing.T) {
 	if _, _, started, err := store.startInvocation("key", "digest", "codex/context", options); err != nil || !started {
 		t.Fatalf("startInvocation() started=%v err=%v", started, err)
 	}
-	if err := store.finishInvocation("key", "codex/context", invocationCompleted, "answer", "cli-session", "", options, false); err != nil {
+	if err := store.finishInvocation("key", "codex/context", invocationCompleted, "answer", "cli-session", "", options, false, externalProfilePin{}, false); err != nil {
 		t.Fatal(err)
 	}
-	sessionID, profile, profileKnown := store.executionContext("codex/context")
-	if sessionID != "cli-session" || profileKnown || profile != (sessionProfile{}) {
+	sessionID, profile, profileKnown, _, externalKnown := store.executionContext("codex/context")
+	if sessionID != "cli-session" || profileKnown || profile != (sessionProfile{}) || externalKnown {
 		t.Fatalf("executionContext() session=%q profile=%#v known=%v", sessionID, profile, profileKnown)
 	}
 }

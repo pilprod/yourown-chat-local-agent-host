@@ -83,21 +83,30 @@ func newServerWithAdapters(cfg Config, store *sessionStore, adapters map[string]
 		// Keep the original v0.3 endpoint for local compatibility while exposing
 		// a native A2A v1 endpoint for kagent RemoteAgent discovery.
 		legacyHandler := legacysrv.NewHandler(executor)
-		legacyCard := legacyAgentCard(name, instanceID, cfg.PublicBaseURL+prefix+"/invoke", catalog)
+		legacyCard := legacyAgentCard(name, instanceID, cfg.PublicBaseURL+prefix+"/invoke", catalog, false)
+		legacyInternalCard := legacyAgentCard(name, instanceID, cfg.PublicBaseURL+prefix+"/invoke", catalog, true)
 		mux.Handle(prefix+"/invoke", legacysrv.NewJSONRPCHandler(legacyHandler))
-		mux.Handle(prefix+legacysrv.WellKnownAgentCardPath, legacysrv.NewStaticAgentCardHandler(legacyCard))
+		mux.Handle(prefix+legacysrv.WellKnownAgentCardPath, selectInternalHandler(
+			legacysrv.NewStaticAgentCardHandler(legacyCard),
+			legacysrv.NewStaticAgentCardHandler(legacyInternalCard),
+		))
 
 		v1Prefix := prefix + "/v1"
 		v1Handler := a2asrv.NewHandler(&v1Executor{AgentExecutor: a2av0.NewAgentExecutor(executor)})
-		v1Card := agentCardV1(name, instanceID, cfg.PublicBaseURL+v1Prefix+"/invoke", cfg.BearerToken != "", catalog)
+		v1Card := agentCardV1(name, instanceID, cfg.PublicBaseURL+v1Prefix+"/invoke", cfg.BearerToken != "", catalog, false)
+		v1InternalCard := agentCardV1(name, instanceID, cfg.PublicBaseURL+v1Prefix+"/invoke", cfg.BearerToken != "", catalog, true)
 		mux.Handle(v1Prefix+"/invoke", a2asrv.NewJSONRPCHandler(v1Handler))
-		mux.Handle(v1Prefix+a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(v1Card))
+		mux.Handle(v1Prefix+a2asrv.WellKnownAgentCardPath, selectInternalHandler(
+			a2asrv.NewStaticAgentCardHandler(v1Card),
+			a2asrv.NewStaticAgentCardHandler(v1InternalCard),
+		))
 	}
 
 	slices.Sort(runtimes)
-	internalHandler := withRequestBodyLimit(mux)
+	coreHandler := withRequestBodyLimit(rejectDuplicateJSONFields(mux))
+	internalHandler := withInternalDispatchTrust(coreHandler)
 	return &Server{
-		networkHandler:  withBearerToken(internalHandler, cfg.BearerToken),
+		networkHandler:  withBearerToken(coreHandler, cfg.BearerToken),
 		internalHandler: internalHandler,
 		runtimes:        runtimes,
 	}
@@ -142,8 +151,20 @@ func (s *Server) AvailableRuntimes() []string {
 	return slices.Clone(s.runtimes)
 }
 
-func legacyAgentCard(name, instanceID, invokeURL string, catalog executionCatalog) *legacya2a.AgentCard {
+func legacyAgentCard(name, instanceID, invokeURL string, catalog executionCatalog, includeExternalProfile bool) *legacya2a.AgentCard {
 	displayName := strings.ToUpper(name[:1]) + name[1:]
+	extensions := []legacya2a.AgentExtension{{
+		URI:         executionProfileExtensionURI,
+		Description: "Selects the model, context-pinned reasoning effort, and per-turn speed tier.",
+		Params:      catalog.extensionParams(instanceID, maxConcurrentTurns),
+	}}
+	if includeExternalProfile {
+		extensions = append(extensions, legacya2a.AgentExtension{
+			URI:         externalAgentProfileExtensionURI,
+			Description: "Applies the immutable cluster-compiled instruction to this invocation.",
+			Params:      externalProfileCapabilityParams(),
+		})
+	}
 	return &legacya2a.AgentCard{
 		Name:               fmt.Sprintf("%s Local Agent (%s)", displayName, instanceID),
 		Description:        fmt.Sprintf("Exposes the authenticated %s coding agent on the user's machine over A2A.", displayName),
@@ -153,15 +174,7 @@ func legacyAgentCard(name, instanceID, invokeURL string, catalog executionCatalo
 		PreferredTransport: legacya2a.TransportProtocolJSONRPC,
 		DefaultInputModes:  []string{"text"},
 		DefaultOutputModes: []string{"text"},
-		Capabilities: legacya2a.AgentCapabilities{
-			Streaming:              false,
-			StateTransitionHistory: true,
-			Extensions: []legacya2a.AgentExtension{{
-				URI:         executionProfileExtensionURI,
-				Description: "Selects the model, context-pinned reasoning effort, and per-turn speed tier.",
-				Params:      catalog.extensionParams(instanceID, maxConcurrentTurns),
-			}},
-		},
+		Capabilities:       legacya2a.AgentCapabilities{Streaming: false, StateTransitionHistory: true, Extensions: extensions},
 		Skills: []legacya2a.AgentSkill{{
 			ID:          name + "-workspace-agent",
 			Name:        displayName + " workspace agent",
@@ -172,8 +185,20 @@ func legacyAgentCard(name, instanceID, invokeURL string, catalog executionCatalo
 	}
 }
 
-func agentCardV1(name, instanceID, invokeURL string, bearerProtected bool, catalog executionCatalog) *a2a.AgentCard {
+func agentCardV1(name, instanceID, invokeURL string, bearerProtected bool, catalog executionCatalog, includeExternalProfile bool) *a2a.AgentCard {
 	displayName := strings.ToUpper(name[:1]) + name[1:]
+	extensions := []a2a.AgentExtension{{
+		URI:         executionProfileExtensionURI,
+		Description: "Selects the model, context-pinned reasoning effort, and per-turn speed tier.",
+		Params:      catalog.extensionParams(instanceID, maxConcurrentTurns),
+	}}
+	if includeExternalProfile {
+		extensions = append(extensions, a2a.AgentExtension{
+			URI:         externalAgentProfileExtensionURI,
+			Description: "Applies the immutable cluster-compiled instruction to this invocation.",
+			Params:      externalProfileCapabilityParams(),
+		})
+	}
 	card := &a2a.AgentCard{
 		Name:        fmt.Sprintf("%s Local Agent (%s)", displayName, instanceID),
 		Description: fmt.Sprintf("Exposes the authenticated %s coding agent on the user's machine over A2A.", displayName),
@@ -181,14 +206,7 @@ func agentCardV1(name, instanceID, invokeURL string, bearerProtected bool, catal
 		SupportedInterfaces: []*a2a.AgentInterface{
 			a2a.NewAgentInterface(invokeURL, a2a.TransportProtocolJSONRPC),
 		},
-		Capabilities: a2a.AgentCapabilities{
-			Streaming: false,
-			Extensions: []a2a.AgentExtension{{
-				URI:         executionProfileExtensionURI,
-				Description: "Selects the model, context-pinned reasoning effort, and per-turn speed tier.",
-				Params:      catalog.extensionParams(instanceID, maxConcurrentTurns),
-			}},
-		},
+		Capabilities:       a2a.AgentCapabilities{Streaming: false, Extensions: extensions},
 		DefaultInputModes:  []string{"text/plain"},
 		DefaultOutputModes: []string{"text/plain"},
 		Skills: []a2a.AgentSkill{{
@@ -209,6 +227,16 @@ func agentCardV1(name, instanceID, invokeURL string, bearerProtected bool, catal
 		}
 	}
 	return card
+}
+
+func selectInternalHandler(network, internal http.Handler) http.Handler {
+	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if isInternalDispatch(request.Context()) {
+			internal.ServeHTTP(writer, request)
+			return
+		}
+		network.ServeHTTP(writer, request)
+	})
 }
 
 func withRequestBodyLimit(next http.Handler) http.Handler {

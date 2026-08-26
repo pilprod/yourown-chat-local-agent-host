@@ -102,11 +102,11 @@ func TestResolveExecutionOptionsProtectsLegacyAndPinnedContexts(t *testing.T) {
 }
 
 func TestRequestDigestPreservesLegacyAndIncludesProfile(t *testing.T) {
-	if got := requestDigest("prompt", executionOptions{}, false); got != promptDigest("prompt") {
+	if got := requestDigest("prompt", executionOptions{}, false, externalAgentProfile{}, false); got != promptDigest("prompt") {
 		t.Fatalf("legacy digest changed: %q", got)
 	}
-	standard := requestDigest("prompt", executionOptions{Model: "gpt-test", Speed: "standard"}, true)
-	fast := requestDigest("prompt", executionOptions{Model: "gpt-test", Speed: "fast"}, true)
+	standard := requestDigest("prompt", executionOptions{Model: "gpt-test", Speed: "standard"}, true, externalAgentProfile{}, false)
+	fast := requestDigest("prompt", executionOptions{Model: "gpt-test", Speed: "fast"}, true, externalAgentProfile{}, false)
 	if standard == fast || standard == promptDigest("prompt") {
 		t.Fatal("execution profile was not included in the request digest")
 	}

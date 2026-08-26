@@ -31,7 +31,7 @@ func newCodexAdapter(cfg Config) (*codexAdapter, error) {
 	return adapter, nil
 }
 
-func (a *codexAdapter) Run(ctx context.Context, previousSessionID, prompt string, options executionOptions) (string, string, error) {
+func (a *codexAdapter) Run(ctx context.Context, previousSessionID, prompt string, options executionOptions, instruction invocationInstruction) (string, string, error) {
 	output, err := os.CreateTemp("", "local-agent-host-codex-*.txt")
 	if err != nil {
 		return "", "", fmt.Errorf("create Codex output file: %w", err)
@@ -42,7 +42,7 @@ func (a *codexAdapter) Run(ctx context.Context, previousSessionID, prompt string
 	}
 	defer os.Remove(outputPath)
 
-	args := a.args(previousSessionID, outputPath, options)
+	args := a.args(previousSessionID, outputPath, options, instruction)
 	result, err := runProcess(ctx, a.binary, args, a.workspace, prompt)
 	sessionID := previousSessionID
 	var parseErr error
@@ -82,9 +82,10 @@ func readFileLimited(path string, limit int) ([]byte, error) {
 	return data, nil
 }
 
-func (a *codexAdapter) args(previousSessionID, outputPath string, options executionOptions) []string {
+func (a *codexAdapter) args(previousSessionID, outputPath string, options executionOptions, instruction invocationInstruction) []string {
 	if previousSessionID != "" {
 		args := appendCodexExecutionOptions([]string{"exec", "resume"}, options)
+		args = appendCodexInvocationPolicy(args, instruction)
 		if a.sandbox == "danger-full-access" {
 			args = append(args, "--dangerously-bypass-approvals-and-sandbox")
 		}
@@ -92,6 +93,7 @@ func (a *codexAdapter) args(previousSessionID, outputPath string, options execut
 	}
 
 	args := appendCodexExecutionOptions([]string{"exec"}, options)
+	args = appendCodexInvocationPolicy(args, instruction)
 	args = append(args, "--json", "--color", "never")
 	switch a.sandbox {
 	case "workspace-write":
@@ -107,6 +109,18 @@ func (a *codexAdapter) args(previousSessionID, outputPath string, options execut
 		args = append(args, "--sandbox", a.sandbox)
 	}
 	return append(args, "--output-last-message", outputPath, "-")
+}
+
+func appendCodexInvocationPolicy(args []string, instruction invocationInstruction) []string {
+	args = append(args, "--ignore-user-config")
+	if !instruction.Present {
+		return args
+	}
+	encoded, err := json.Marshal(instruction.Text)
+	if err != nil {
+		panic(err)
+	}
+	return append(args, "--config", "developer_instructions="+string(encoded))
 }
 
 func appendCodexExecutionOptions(args []string, options executionOptions) []string {
