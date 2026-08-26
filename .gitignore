@@ -1,0 +1,9 @@
+/bin/
+/dist/
+*.log
+.env
+.DS_Store
+coverage.out
+/.local-agent-host/
+/sessions.json
+/state.json

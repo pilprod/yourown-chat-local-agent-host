@@ -1,0 +1,80 @@
+# Security policy
+
+YourOwn.Chat Local Agent Host gives remote A2A callers access to coding agents
+authenticated on a user's machine. Treat every deployment and change as
+security-sensitive.
+
+## Supported versions
+
+| Version | Security support |
+| --- | --- |
+| Current `main` branch | Supported |
+| Older commits, forks, and untagged builds | Not supported |
+
+Until tagged releases are published, security fixes are made only on `main`.
+
+## Report a vulnerability
+
+Do not disclose a suspected vulnerability in a public issue, discussion, pull
+request, log, or chat transcript.
+
+Use the repository's **Security > Advisories > Report a vulnerability** flow to
+open a private report. Include:
+
+- the affected commit or version;
+- the operating system and local agent involved;
+- reproduction steps or a minimal proof of concept;
+- the expected and observed security boundary;
+- potential impact and any known mitigations.
+
+If private vulnerability reporting is unavailable, contact the repository
+owner privately through GitHub before sharing technical details. Maintainers
+will acknowledge the report, assess impact, coordinate a fix, and agree on a
+disclosure timeline with the reporter.
+
+## Deployment guidance
+
+- Keep `AGENT_HOST_LISTEN` on loopback. Put an authenticated and encrypted
+  tunnel or relay in front of the host instead of exposing it directly.
+- Always configure a unique `AGENT_HOST_BEARER_TOKEN` with at least 32 random
+  bytes for remote use. Store it in a secret manager, never in source control or
+  command history, and rotate it after suspected exposure.
+- Use an HTTPS `AGENT_HOST_PUBLIC_BASE_URL` whose routing is restricted to the
+  intended orchestrator. Apply identity-aware access and network policy in
+  addition to the host's Bearer check.
+- Limit `AGENT_HOST_WORKSPACE` to a dedicated Git worktree. Do not use a home
+  directory, credentials directory, broad projects directory, or shared
+  workspace.
+- Run the process as an unprivileged user. Restrict that account's filesystem,
+  SSH agent, cloud credentials, keychain, and network access.
+- Review `CODEX_SANDBOX`, `CLAUDE_PERMISSION_MODE`, and the local clients' own
+  permissions before accepting remote tasks.
+- Treat the Agent Host state file as sensitive. It contains session identifiers
+  and terminal invocation results and must remain owner-readable only.
+- Keep the host, Go toolchain, local clients, tunnel software, and operating
+  system patched.
+
+The unauthenticated `/healthz` endpoint intentionally returns only `ok` and must
+not expose adapter availability, paths, versions, tokens, sessions, or request
+data.
+
+## Security boundaries and non-goals
+
+The host does not store provider API keys and cannot grant a local agent more
+access than the operating-system account and client configuration already
+allow. It does, however, let an authorized remote caller exercise that access.
+Bearer authentication alone does not provide caller authorization, task-level
+policy, human approval, network isolation, or audit retention.
+
+The fixed workspace prevents an A2A request from choosing an arbitrary working
+directory, but it is not a complete filesystem sandbox. Symlinks, invoked
+tools, subprocesses, local client settings, and ambient credentials can cross
+repository boundaries unless the operating system and local client prevent it.
+
+## Suspected compromise
+
+Stop the host and its tunnel, revoke or rotate the Bearer token, preserve logs
+and the state file without publishing them, inspect the workspace and Git
+history, terminate affected local agent sessions, and rotate any ambient
+credentials the agent could access. Resume service only after the exposure path
+has been understood and remediated.
