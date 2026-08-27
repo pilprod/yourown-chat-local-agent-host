@@ -13,10 +13,12 @@ import (
 	"testing"
 )
 
+const testClusterProfileRevision = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
 func TestRegistrationStateKeepsCredentialOutsideFormattingAndGenericJSON(t *testing.T) {
 	source := registrationTestCredential("refresh-credential-do-not-print")
 	want := append([]byte(nil), source...)
-	state, err := NewRegistrationState("registration-01", "cluster-profile-01", source)
+	state, err := NewRegistrationState("registration-01", "cluster-profile-01", testClusterProfileRevision, source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +72,7 @@ func TestRegistrationStoreCreatesReplacesAndLoadsPrivateState(t *testing.T) {
 	assertRegistrationMode(t, root, 0o700)
 
 	firstCredential := registrationTestCredential(string([]byte{0x00, 0xfb, 0xff, 's', 'e', 'c', 'r', 'e', 't'}))
-	first, err := NewRegistrationState("registration-01", "cluster-profile-01", firstCredential)
+	first, err := NewRegistrationState("registration-01", "cluster-profile-01", testClusterProfileRevision, firstCredential)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,13 +96,16 @@ func TestRegistrationStoreCreatesReplacesAndLoadsPrivateState(t *testing.T) {
 	if bytes.Contains(raw, []byte("enrollment")) || bytes.Contains(raw, []byte("session")) {
 		t.Fatal("state file contains a forbidden credential class")
 	}
+	if !bytes.Contains(raw, []byte(`"version":"v2"`)) || !bytes.Contains(raw, []byte(`"clusterProfileRevision":"`+testClusterProfileRevision+`"`)) {
+		t.Fatal("state file does not bind registration state v2 to the cluster profile revision")
+	}
 
 	loaded, err := store.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer loaded.Destroy()
-	if loaded.RegistrationUID != first.RegistrationUID || loaded.ClusterProfileID != first.ClusterProfileID || loaded.Revoked() {
+	if loaded.RegistrationUID != first.RegistrationUID || loaded.ClusterProfileID != first.ClusterProfileID || loaded.ClusterProfileRevision != first.ClusterProfileRevision || loaded.Revoked() {
 		t.Fatalf("Load() = %v", loaded)
 	}
 	loadedCredential, ok := loaded.RefreshCredential()
@@ -110,7 +115,7 @@ func TestRegistrationStoreCreatesReplacesAndLoadsPrivateState(t *testing.T) {
 	zeroSecret(loadedCredential)
 
 	secondCredential := registrationTestCredential("second-refresh-credential")
-	second, err := NewRegistrationState("registration-02", "cluster-profile-02", secondCredential)
+	second, err := NewRegistrationState("registration-02", "cluster-profile-02", testClusterProfileRevision, secondCredential)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +130,7 @@ func TestRegistrationStoreCreatesReplacesAndLoadsPrivateState(t *testing.T) {
 	}
 	defer replaced.Destroy()
 	replacedCredential, ok := replaced.RefreshCredential()
-	if !ok || replaced.RegistrationUID != "registration-02" || replaced.ClusterProfileID != "cluster-profile-02" || !bytes.Equal(replacedCredential, secondCredential) {
+	if !ok || replaced.RegistrationUID != "registration-02" || replaced.ClusterProfileID != "cluster-profile-02" || replaced.ClusterProfileRevision != testClusterProfileRevision || !bytes.Equal(replacedCredential, secondCredential) {
 		t.Fatalf("replacement Load() = %v", replaced)
 	}
 	zeroSecret(replacedCredential)
@@ -138,7 +143,7 @@ func TestRegistrationStoreRevokeAndDeleteRemovePersistedCredential(t *testing.T)
 		t.Fatal(err)
 	}
 	credential := registrationTestCredential("credential-to-revoke")
-	state, err := NewRegistrationState("registration-01", "cluster-profile-01", credential)
+	state, err := NewRegistrationState("registration-01", "cluster-profile-01", testClusterProfileRevision, credential)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +162,7 @@ func TestRegistrationStoreRevokeAndDeleteRemovePersistedCredential(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !revoked.Revoked() || revoked.RegistrationUID != state.RegistrationUID || revoked.ClusterProfileID != state.ClusterProfileID {
+	if !revoked.Revoked() || revoked.RegistrationUID != state.RegistrationUID || revoked.ClusterProfileID != state.ClusterProfileID || revoked.ClusterProfileRevision != state.ClusterProfileRevision {
 		t.Fatalf("revoked state = %v", revoked)
 	}
 	if secret, ok := revoked.RefreshCredential(); ok || secret != nil {
@@ -195,7 +200,7 @@ func TestRegistrationStoreFailsClosedForTornPrimaryAndNeverRecoversTemp(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, err := NewRegistrationState("registration-01", "cluster-profile-01", registrationTestCredential("refresh-credential"))
+	state, err := NewRegistrationState("registration-01", "cluster-profile-01", testClusterProfileRevision, registrationTestCredential("refresh-credential"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +227,7 @@ func TestRegistrationStoreFailsClosedForTornPrimaryAndNeverRecoversTemp(t *testi
 	if err := os.WriteFile(temporaryPath, valid, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, registrationStateFileName), []byte(`{"version":"v1"`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, registrationStateFileName), []byte(`{"version":"v2"`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Load(); err == nil || errors.Is(err, ErrRegistrationNotFound) {
@@ -239,13 +244,13 @@ func TestRegistrationStoreFailsClosedForTornPrimaryAndNeverRecoversTemp(t *testi
 }
 
 func TestDecodeRegistrationStateRejectsNonCanonicalOrForbiddenState(t *testing.T) {
-	base := `{"version":"v1","registrationUid":"registration-01","clusterProfileId":"cluster-profile-01","refreshCredential":"YWJj"}`
+	base := `{"version":"v2","registrationUid":"registration-01","clusterProfileId":"cluster-profile-01","clusterProfileRevision":"` + testClusterProfileRevision + `","refreshCredential":"YWJj"}`
 	tests := []struct {
 		name string
 		raw  []byte
 		want string
 	}{
-		{name: "torn", raw: []byte(`{"version":"v1"`), want: "one JSON object"},
+		{name: "torn", raw: []byte(`{"version":"v2"`), want: "one JSON object"},
 		{name: "trailing document", raw: []byte(base + `{}`), want: "exactly one JSON object"},
 		{name: "duplicate credential", raw: []byte(strings.Replace(base, `"refreshCredential":"YWJj"`, `"refreshCredential":"YWJj","refreshCredential":"YWJj"`, 1)), want: "duplicate JSON object key"},
 		{name: "enrollment token", raw: []byte(strings.Replace(base, `"refreshCredential":`, `"enrollmentToken":"secret","refreshCredential":`, 1)), want: "exactly the documented fields"},
@@ -255,7 +260,11 @@ func TestDecodeRegistrationStateRejectsNonCanonicalOrForbiddenState(t *testing.T
 		{name: "escaped base64", raw: []byte(strings.Replace(base, `"YWJj"`, `"YW\\u004Aj"`, 1)), want: "canonical unpadded base64url"},
 		{name: "empty credential", raw: []byte(strings.Replace(base, `"YWJj"`, `""`, 1)), want: "canonical unpadded base64url"},
 		{name: "credential object", raw: []byte(strings.Replace(base, `"YWJj"`, `{"token":"secret"}`, 1)), want: "canonical unpadded base64url"},
-		{name: "unknown version", raw: []byte(strings.Replace(base, `"v1"`, `"v2"`, 1)), want: "version must be"},
+		{name: "legacy v1 shape", raw: []byte(`{"version":"v1","registrationUid":"registration-01","clusterProfileId":"cluster-profile-01","refreshCredential":"YWJj"}`), want: "earlier versions are not reinterpreted"},
+		{name: "old v1", raw: []byte(strings.Replace(base, `"v2"`, `"v1"`, 1)), want: "earlier versions are not reinterpreted"},
+		{name: "unknown version", raw: []byte(strings.Replace(base, `"v2"`, `"v3"`, 1)), want: "version must be"},
+		{name: "missing profile revision", raw: []byte(strings.Replace(base, `,"clusterProfileRevision":"`+testClusterProfileRevision+`"`, ``, 1)), want: "documented fields"},
+		{name: "invalid profile revision", raw: []byte(strings.Replace(base, testClusterProfileRevision, "sha256:ABC", 1)), want: "profile revision"},
 		{name: "empty registration UID", raw: []byte(strings.Replace(base, `"registration-01"`, `""`, 1)), want: "registration UID"},
 		{name: "control in profile ID", raw: []byte(strings.Replace(base, `"cluster-profile-01"`, `"cluster\\nprofile"`, 1)), want: "cluster ID must be"},
 		{name: "invalid inner credential", raw: []byte(strings.Replace(base, `"YWJj"`, `"YWJjPQ"`, 1)), want: "canonical unpadded base64url bytes"},
@@ -305,7 +314,7 @@ func TestRegistrationStoreRejectsSymlinkTargets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, err := NewRegistrationState("registration-01", "cluster-profile-01", registrationTestCredential("refresh-credential"))
+	state, err := NewRegistrationState("registration-01", "cluster-profile-01", testClusterProfileRevision, registrationTestCredential("refresh-credential"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +380,7 @@ func TestRegistrationStoreRejectsInsecurePermissions(t *testing.T) {
 		t.Fatalf("NewRegistrationStore(0755) error = %v", err)
 	}
 
-	state, err := NewRegistrationState("registration-01", "cluster-profile-01", registrationTestCredential("refresh-credential"))
+	state, err := NewRegistrationState("registration-01", "cluster-profile-01", testClusterProfileRevision, registrationTestCredential("refresh-credential"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -466,7 +475,7 @@ func TestNewRegistrationStateEnforcesPublishedIdentityAndCredentialBounds(t *tes
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			state, err := NewRegistrationState(test.registrationUID, test.clusterProfileID, test.refreshCredential)
+			state, err := NewRegistrationState(test.registrationUID, test.clusterProfileID, testClusterProfileRevision, test.refreshCredential)
 			state.Destroy()
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("NewRegistrationState() error = %v, want containing %q", err, test.want)
@@ -475,11 +484,18 @@ func TestNewRegistrationStateEnforcesPublishedIdentityAndCredentialBounds(t *tes
 	}
 
 	for _, registrationUID := range []string{"a", "A0", "registration.one_two~three-four"} {
-		state, err := NewRegistrationState(registrationUID, "cluster-01", validCredential)
+		state, err := NewRegistrationState(registrationUID, "cluster-01", testClusterProfileRevision, validCredential)
 		if err != nil {
 			t.Fatalf("NewRegistrationState(%q) error = %v", registrationUID, err)
 		}
 		state.Destroy()
+	}
+	for _, revision := range []string{"", "sha256:ABC", "sha256:" + strings.Repeat("A", 64), "sha512:" + strings.Repeat("a", 64)} {
+		state, err := NewRegistrationState("registration-01", "cluster-01", revision, validCredential)
+		state.Destroy()
+		if err == nil || !strings.Contains(err.Error(), "profile revision") {
+			t.Fatalf("NewRegistrationState(revision=%q) error = %v", revision, err)
+		}
 	}
 }
 

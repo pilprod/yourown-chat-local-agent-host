@@ -70,7 +70,12 @@ v2 owner config advertises only runtime capacity, launcher policy, slot count,
 and isolated roots; it cannot select runner profiles or cluster-owned agent
 desired state, and v1 is rejected rather than reinterpreted. See
 [docs/client-local.md](docs/client-local.md) for the strict owner-config format
-and validation boundary.
+and validation boundary. Managed doctor also requires a separate owner-trusted
+ClusterProfile v1. It accepts only a strict HTTPS broker endpoint and either
+system roots or a parsed inline CA bundle, has no insecure or
+Cloudflare-specific mode, and produces a canonical revision. Durable
+registration state v2 binds both that profile ID and revision; v1 registration
+state is rejected rather than silently migrated.
 
 For a native slot, keep host configuration in canonical `AGENT_HOST_*`
 variables and pass credentials only by file path. The manager deliberately

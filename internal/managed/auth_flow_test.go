@@ -211,7 +211,7 @@ func TestAuthFlowEnrollPersistsOnlyDurableRegistration(t *testing.T) {
 	}
 	defer stored.Destroy()
 	storedRefresh, ok := stored.RefreshCredential()
-	if !ok || stored.RegistrationUID != "registration-01" || stored.ClusterProfileID != "cluster-01" || !bytes.Equal(storedRefresh, refreshToken) {
+	if !ok || stored.RegistrationUID != "registration-01" || stored.ClusterProfileID != "cluster-01" || stored.ClusterProfileRevision != testClusterProfileRevision || !bytes.Equal(storedRefresh, refreshToken) {
 		t.Fatalf("stored registration = %v", stored)
 	}
 	zeroSecret(storedRefresh)
@@ -221,6 +221,19 @@ func TestAuthFlowEnrollPersistsOnlyDurableRegistration(t *testing.T) {
 	assertSecretAbsent(t, raw, enrollmentToken)
 	if !bytes.Contains(raw, []byte(base64.RawURLEncoding.EncodeToString(refreshToken))) {
 		t.Fatal("durable registration did not contain the encoded refresh credential")
+	}
+}
+
+func TestAuthFlowRequiresExactTrustedClusterProfilePair(t *testing.T) {
+	store, _ := newAuthTestStore(t)
+	broker := &fakeAuthBroker{}
+	if _, err := newAuthFlow(broker, store, "Cluster-01", testClusterProfileRevision, authTestNow); err == nil || !strings.Contains(err.Error(), "cluster profile ID") {
+		t.Fatalf("newAuthFlow(invalid ID) error = %v", err)
+	}
+	for _, revision := range []string{"", "sha256:ABC", "sha256:" + strings.Repeat("A", 64)} {
+		if _, err := newAuthFlow(broker, store, "cluster-01", revision, authTestNow); err == nil || !strings.Contains(err.Error(), "profile revision") {
+			t.Fatalf("newAuthFlow(revision=%q) error = %v", revision, err)
+		}
 	}
 }
 
@@ -398,7 +411,7 @@ func TestAuthFlowConcurrentEnrollConsumesOneCredential(t *testing.T) {
 func TestAuthFlowMintSessionUsesRefreshTransiently(t *testing.T) {
 	store, root := newAuthTestStore(t)
 	refreshToken := registrationTestCredential("stored-refresh")
-	state, err := NewRegistrationState("registration-01", "cluster-01", refreshToken)
+	state, err := NewRegistrationState("registration-01", "cluster-01", testClusterProfileRevision, refreshToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -476,6 +489,18 @@ func TestAuthFlowMintSessionGuardsDurableBinding(t *testing.T) {
 			name: "cluster mismatch",
 			configure: func(t *testing.T, store *RegistrationStore) {
 				state := authTestRegistration(t, "registration-01", "cluster-other", "other-refresh")
+				defer state.Destroy()
+				if err := store.Create(&state); err != nil {
+					t.Fatal(err)
+				}
+			},
+			clusterID: "cluster-01",
+			want:      ErrRegistrationClusterMismatch,
+		},
+		{
+			name: "profile revision mismatch",
+			configure: func(t *testing.T, store *RegistrationStore) {
+				state := authTestRegistrationWithRevision(t, "registration-01", "cluster-01", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "other-revision-refresh")
 				defer state.Destroy()
 				if err := store.Create(&state); err != nil {
 					t.Fatal(err)
@@ -762,7 +787,7 @@ func newAuthTestStore(t *testing.T) (*RegistrationStore, string) {
 
 func mustNewAuthFlow(t *testing.T, broker AuthBroker, registrations RegistrationRepository, clusterProfileID string, now func() time.Time) *AuthFlow {
 	t.Helper()
-	flow, err := newAuthFlow(broker, registrations, clusterProfileID, now)
+	flow, err := newAuthFlow(broker, registrations, clusterProfileID, testClusterProfileRevision, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -779,8 +804,12 @@ func mustEphemeralCredential(t *testing.T, seed string) EphemeralCredential {
 }
 
 func authTestRegistration(t *testing.T, registrationUID, clusterProfileID, seed string) RegistrationState {
+	return authTestRegistrationWithRevision(t, registrationUID, clusterProfileID, testClusterProfileRevision, seed)
+}
+
+func authTestRegistrationWithRevision(t *testing.T, registrationUID, clusterProfileID, clusterProfileRevision, seed string) RegistrationState {
 	t.Helper()
-	state, err := NewRegistrationState(registrationUID, clusterProfileID, registrationTestCredential(seed))
+	state, err := NewRegistrationState(registrationUID, clusterProfileID, clusterProfileRevision, registrationTestCredential(seed))
 	if err != nil {
 		t.Fatal(err)
 	}

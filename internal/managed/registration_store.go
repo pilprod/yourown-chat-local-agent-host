@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	RegistrationStateVersionV1 = "v1"
+	RegistrationStateVersionV2 = "v2"
 
 	registrationStateFileName = "managed-registration.json"
 	registrationTempPrefix    = ".managed-registration-"
@@ -48,10 +48,11 @@ var ErrRegistrationExists = errors.New("managed registration state already exist
 // Refresh credentials are deliberately kept in an unexported byte slice. Use
 // RefreshCredential to obtain an owned copy and Destroy as soon as the state is
 // no longer needed. Formatting a RegistrationState always redacts the secret.
-// A revoked state retains only the two non-secret identifiers.
+// A revoked state retains only the three non-secret binding identifiers.
 type RegistrationState struct {
-	RegistrationUID  string
-	ClusterProfileID string
+	RegistrationUID        string
+	ClusterProfileID       string
+	ClusterProfileRevision string
 
 	refreshCredential *opaqueRefreshCredential
 }
@@ -64,11 +65,12 @@ type opaqueRefreshCredential struct {
 // credential must already be the canonical unpadded-base64url bytes returned
 // by the provider protocol. The caller retains ownership of
 // refreshCredential and should clear its own copy when it is no longer needed.
-func NewRegistrationState(registrationUID, clusterProfileID string, refreshCredential []byte) (RegistrationState, error) {
+func NewRegistrationState(registrationUID, clusterProfileID, clusterProfileRevision string, refreshCredential []byte) (RegistrationState, error) {
 	state := RegistrationState{
-		RegistrationUID:   registrationUID,
-		ClusterProfileID:  clusterProfileID,
-		refreshCredential: &opaqueRefreshCredential{bytes: cloneSecret(refreshCredential)},
+		RegistrationUID:        registrationUID,
+		ClusterProfileID:       clusterProfileID,
+		ClusterProfileRevision: clusterProfileRevision,
+		refreshCredential:      &opaqueRefreshCredential{bytes: cloneSecret(refreshCredential)},
 	}
 	if err := validateRegistrationState(&state, false); err != nil {
 		state.Destroy()
@@ -482,12 +484,18 @@ func encodeRegistrationState(state *RegistrationState) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encode managed cluster profile ID: %w", err)
 	}
+	clusterProfileRevision, err := json.Marshal(state.ClusterProfileRevision)
+	if err != nil {
+		return nil, fmt.Errorf("encode managed cluster profile revision: %w", err)
+	}
 	credential := registrationCredentialBytes(state)
-	payload := make([]byte, 0, len(registrationUID)+len(clusterProfileID)+base64.RawURLEncoding.EncodedLen(len(credential))+128)
-	payload = append(payload, `{"version":"v1","registrationUid":`...)
+	payload := make([]byte, 0, len(registrationUID)+len(clusterProfileID)+len(clusterProfileRevision)+base64.RawURLEncoding.EncodedLen(len(credential))+176)
+	payload = append(payload, `{"version":"v2","registrationUid":`...)
 	payload = append(payload, registrationUID...)
 	payload = append(payload, `,"clusterProfileId":`...)
 	payload = append(payload, clusterProfileID...)
+	payload = append(payload, `,"clusterProfileRevision":`...)
+	payload = append(payload, clusterProfileRevision...)
 	payload = append(payload, `,"refreshCredential":`...)
 	if len(credential) == 0 {
 		payload = append(payload, "null}\n"...)
@@ -521,20 +529,28 @@ func decodeRegistrationState(raw []byte) (RegistrationState, error) {
 			zeroSecret(field)
 		}
 	}()
-	if err := requireExactKeys(fields, "version", "registrationUid", "clusterProfileId", "refreshCredential"); err != nil {
+	var version string
+	if err := json.Unmarshal(fields["version"], &version); err != nil || version != RegistrationStateVersionV2 {
+		return RegistrationState{}, fmt.Errorf("managed registration state version must be %q; earlier versions are not reinterpreted", RegistrationStateVersionV2)
+	}
+	if err := requireExactKeys(fields, "version", "registrationUid", "clusterProfileId", "clusterProfileRevision", "refreshCredential"); err != nil {
 		return RegistrationState{}, fmt.Errorf("managed registration state %w", err)
 	}
-	var version, registrationUID, clusterProfileID string
-	if err := json.Unmarshal(fields["version"], &version); err != nil || version != RegistrationStateVersionV1 {
-		return RegistrationState{}, fmt.Errorf("managed registration state version must be %q", RegistrationStateVersionV1)
-	}
+	var registrationUID, clusterProfileID, clusterProfileRevision string
 	if err := json.Unmarshal(fields["registrationUid"], &registrationUID); err != nil {
 		return RegistrationState{}, fmt.Errorf("managed registration UID must be a string")
 	}
 	if err := json.Unmarshal(fields["clusterProfileId"], &clusterProfileID); err != nil {
 		return RegistrationState{}, fmt.Errorf("managed cluster profile ID must be a string")
 	}
-	state := RegistrationState{RegistrationUID: registrationUID, ClusterProfileID: clusterProfileID}
+	if err := json.Unmarshal(fields["clusterProfileRevision"], &clusterProfileRevision); err != nil {
+		return RegistrationState{}, fmt.Errorf("managed cluster profile revision must be a string")
+	}
+	state := RegistrationState{
+		RegistrationUID:        registrationUID,
+		ClusterProfileID:       clusterProfileID,
+		ClusterProfileRevision: clusterProfileRevision,
+	}
 	credentialField := bytes.TrimSpace(fields["refreshCredential"])
 	if !bytes.Equal(credentialField, []byte("null")) {
 		credential, err := decodeRefreshCredential(credentialField)
@@ -637,6 +653,9 @@ func validateRegistrationState(state *RegistrationState, allowRevoked bool) erro
 	}
 	if _, err := transport.ParseClusterID(state.ClusterProfileID); err != nil {
 		return fmt.Errorf("managed cluster profile ID: %w", err)
+	}
+	if err := validateClusterProfileRevision(state.ClusterProfileRevision); err != nil {
+		return err
 	}
 	credential := registrationCredentialBytes(state)
 	if len(credential) == 0 {

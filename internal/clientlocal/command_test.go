@@ -63,26 +63,31 @@ func TestManagedDoctorValidatesPlanWithoutClaimingRuntimeReadiness(t *testing.T)
 	}
 	configPath := filepath.Join(directory, "managed.json")
 	writeOwnerJSON(t, configPath, config)
+	clusterProfilePath := filepath.Join(directory, "cluster-profile.json")
+	writeOwnerJSON(t, clusterProfilePath, map[string]any{
+		"version":        "v1",
+		"id":             "cluster-01",
+		"brokerEndpoint": "https://private-broker.example.com",
+		"tls":            map[string]any{"trustMode": "system-roots"},
+	})
+	profile, err := managed.LoadClusterProfile(clusterProfilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	stdout := &bytes.Buffer{}
 	stderr := &bytes.Buffer{}
 	deps := testDependencies(directory, stdout, stderr)
 	deps.BYD = bydctl.Dependencies{}
 
-	err := Execute(context.Background(), []string{"managed", "doctor", "--config", configPath}, deps)
+	err = Execute(context.Background(), []string{"managed", "doctor", "--config", configPath, "--cluster-profile", clusterProfilePath}, deps)
 	if err != nil {
 		t.Fatalf("Execute() error = %v", err)
 	}
-	wantLines := []string{
-		"managed capacity config valid: version=v2 capacities=1 advertised-slots=3",
-		"validation scope: owner capacity syntax, offered runtimes, local launcher policy, advertised slot bounds, and deterministic local paths",
-		"runtime readiness: not checked; no cluster desired state, executable selection, provider authentication, launcher startup, enrollment, or cluster connectivity was received or performed",
+	want := "managed configuration valid: cluster-profile-id=cluster-01 cluster-profile-revision=" + profile.Revision() + " capacities=1 advertised-slots=3\n"
+	if stdout.String() != want {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), want)
 	}
-	for _, line := range wantLines {
-		if !strings.Contains(stdout.String(), line) {
-			t.Fatalf("stdout = %q, want line %q", stdout.String(), line)
-		}
-	}
-	for _, private := range []string{directory, plannedRoot, "sha256:"} {
+	for _, private := range []string{directory, plannedRoot, "private-broker.example.com", "system-roots", configPath, clusterProfilePath} {
 		if strings.Contains(stdout.String(), private) {
 			t.Fatalf("stdout exposes private capacity detail %q: %q", private, stdout.String())
 		}
@@ -116,6 +121,11 @@ func TestManagedDoctorRequiresExplicitConfig(t *testing.T) {
 	if !errors.Is(err, ErrUsage) || !strings.Contains(err.Error(), "--config is required") {
 		t.Fatalf("Execute() error = %v", err)
 	}
+	configPath := filepath.Join(t.TempDir(), "managed.json")
+	err = Execute(context.Background(), []string{"managed", "doctor", "--config", configPath}, testDependencies(t.TempDir(), stdout, stderr))
+	if !errors.Is(err, ErrUsage) || !strings.Contains(err.Error(), "--cluster-profile is required") {
+		t.Fatalf("Execute(--config only) error = %v", err)
+	}
 }
 
 func TestHelpDescribesAuthorityModesWithoutManagedLifecycle(t *testing.T) {
@@ -127,7 +137,7 @@ func TestHelpDescribesAuthorityModesWithoutManagedLifecycle(t *testing.T) {
 	}
 	want := "Usage:\n" +
 		"  client-local byd <doctor|run> [flags]\n" +
-		"  client-local managed doctor --config <absolute-owner-only-path>\n"
+		"  client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>\n"
 	if stdout.String() != want {
 		t.Fatalf("stdout = %q, want %q", stdout.String(), want)
 	}
@@ -146,10 +156,11 @@ func testDependencies(workingDirectory string, stdout, stderr *bytes.Buffer) Dep
 			PollInterval: time.Millisecond,
 			StopTimeout:  time.Second,
 		},
-		Stdout:            stdout,
-		Stderr:            stderr,
-		LoadManagedConfig: managed.LoadConfig,
-		BuildManagedPlan:  managed.BuildPlan,
+		Stdout:             stdout,
+		Stderr:             stderr,
+		LoadManagedConfig:  managed.LoadConfig,
+		LoadClusterProfile: managed.LoadClusterProfile,
+		BuildManagedPlan:   managed.BuildPlan,
 	}
 }
 

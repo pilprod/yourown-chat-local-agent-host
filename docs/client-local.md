@@ -41,10 +41,12 @@ shared with `agent-hostctl`; only the launcher flag and its label differ.
 The only managed command in this slice is:
 
 ```bash
-client-local managed doctor --config /absolute/private/path/managed.json
+client-local managed doctor \
+  --config /absolute/private/path/managed.json \
+  --cluster-profile /absolute/private/path/cluster.json
 ```
 
-The config is a trusted node-local owner document, not a kagent or Substrate
+The capacity config is a trusted node-local owner document, not a kagent or Substrate
 wire type. It advertises capacity and local launcher policy only; it is not an
 agent desired-state document. It must be a normalized absolute, non-symlink,
 owner-only regular file. Its exact v2 shape is:
@@ -89,11 +91,52 @@ and provider CLI. Cluster-owned execution desired state must arrive later over
 the authenticated Substrate assignment channel; it is never inferred from this
 owner document. The old v1 shape is rejected rather than reinterpreted.
 
+The cluster profile is a separate owner-trusted connection document. It does
+not change capacity, launcher, or cluster-owned desired state. Its exact v1
+shape with operating-system trust roots is:
+
+```json
+{
+  "version": "v1",
+  "id": "production-eu",
+  "brokerEndpoint": "https://broker.example.com",
+  "tls": {
+    "trustMode": "system-roots"
+  }
+}
+```
+
+For a private CA, `tls` instead uses the exact shape below. `serverName` is an
+optional DNS-only TLS verification/SNI override in either trust mode.
+
+```json
+{
+  "trustMode": "inline-ca",
+  "caBundlePem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
+  "serverName": "broker.internal.example.com"
+}
+```
+
+The broker endpoint accepts only `https://host[:port]`: no credentials, query,
+fragment, path, non-ASCII host, zone-scoped address, or ambiguous IP spelling.
+Default port 443, host case, a DNS root dot, IP spelling, SNI, and CA bundles are
+normalized before producing canonical JSON and a deterministic
+`sha256:<64-lowercase-hex>` revision. TLS trust is explicit: exactly one of
+`system-roots` or a parsed inline bundle containing only CA certificates.
+There is no insecure mode and no Cloudflare dependency. Both the cluster
+profile and capacity config must be owner-only, stable, regular non-symlink
+files below safe parent directories.
+
+Durable registration state is v2 and binds both the cluster profile ID and its
+exact revision. State v1 is rejected rather than migrated; changing the trusted
+endpoint, SNI, or CA requires an explicit re-enrollment/recovery decision.
+
 ## What doctor proves
 
 `managed doctor` proves only that:
 
 - the owner config is syntactically strict and owner-only;
+- the cluster profile has a strict HTTPS endpoint and explicit TLS trust;
 - every advertised runtime and local launcher policy is supported;
 - the single-registration advertised-slot bound is respected;
 - slot expansion and private local slot/workspace paths are deterministic.
@@ -105,3 +148,7 @@ cluster/runtime readiness. There are intentionally no managed `run`, `enroll`,
 `connect`, or `scale` placeholders in this slice. Those actions must be driven
 by the public provider-neutral Substrate external-Worker lifecycle when that
 protocol is available.
+
+Doctor prints only the cluster profile ID and revision plus capacity and slot
+counts. It never prints the endpoint, SNI, CA bundle, local paths, or
+credentials.

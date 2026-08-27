@@ -192,67 +192,75 @@ func validateAbsoluteNormalizedPath(value, field, capacityID string, rejectFiles
 }
 
 func readOwnerFile(filePath string) ([]byte, error) {
+	return readStableOwnerFile(filePath, "managed owner config", maxConfigBytes)
+}
+
+func readStableOwnerFile(filePath, label string, maxBytes int64) ([]byte, error) {
 	if strings.TrimSpace(filePath) == "" || !filepath.IsAbs(filePath) || filepath.Clean(filePath) != filePath {
-		return nil, fmt.Errorf("managed owner config path must be absolute and normalized")
+		return nil, fmt.Errorf("%s path must be absolute and normalized", label)
 	}
 	linkInfo, err := os.Lstat(filePath)
 	if err != nil {
-		return nil, fmt.Errorf("inspect managed owner config: %w", err)
+		return nil, fmt.Errorf("inspect %s: %w", label, err)
 	}
 	if linkInfo.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("managed owner config must not be a symbolic link")
+		return nil, fmt.Errorf("%s must not be a symbolic link", label)
 	}
 	resolved, err := filepath.EvalSymlinks(filePath)
 	if err != nil {
-		return nil, fmt.Errorf("resolve managed owner config: %w", err)
+		return nil, fmt.Errorf("resolve %s: %w", label, err)
 	}
 	file, err := os.Open(resolved)
 	if err != nil {
-		return nil, fmt.Errorf("open managed owner config: %w", err)
+		return nil, fmt.Errorf("open %s: %w", label, err)
 	}
 	defer file.Close()
 	openedInfo, err := file.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("inspect opened managed owner config: %w", err)
+		return nil, fmt.Errorf("inspect opened %s: %w", label, err)
 	}
 	pathInfo, err := os.Lstat(resolved)
 	if err != nil || pathInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(openedInfo, pathInfo) {
-		return nil, fmt.Errorf("managed owner config changed while it was opened")
+		return nil, fmt.Errorf("%s changed while it was opened", label)
 	}
 	if !openedInfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("managed owner config must be a regular file")
+		return nil, fmt.Errorf("%s must be a regular file", label)
 	}
 	if openedInfo.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("managed owner config must be owner-only")
+		return nil, fmt.Errorf("%s must be owner-only", label)
 	}
-	if err := validateParents(filepath.Dir(resolved)); err != nil {
+	if err := validateOwnerFileParents(filepath.Dir(resolved), label); err != nil {
 		return nil, err
 	}
-	raw, err := io.ReadAll(io.LimitReader(file, maxConfigBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read managed owner config: %w", err)
+		return nil, fmt.Errorf("read %s: %w", label, err)
 	}
-	if len(raw) > maxConfigBytes {
-		return nil, fmt.Errorf("managed owner config exceeds %d bytes", maxConfigBytes)
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("%s exceeds %d bytes", label, maxBytes)
 	}
 	afterRead, err := file.Stat()
 	if err != nil || openedInfo.Size() != afterRead.Size() || !openedInfo.ModTime().Equal(afterRead.ModTime()) {
-		return nil, fmt.Errorf("managed owner config changed while it was read")
+		return nil, fmt.Errorf("%s changed while it was read", label)
+	}
+	pathAfterRead, err := os.Lstat(resolved)
+	if err != nil || pathAfterRead.Mode()&os.ModeSymlink != 0 || !os.SameFile(openedInfo, pathAfterRead) || openedInfo.Mode() != pathAfterRead.Mode() || openedInfo.Size() != pathAfterRead.Size() || !openedInfo.ModTime().Equal(pathAfterRead.ModTime()) {
+		return nil, fmt.Errorf("%s path changed while it was read", label)
 	}
 	return raw, nil
 }
 
-func validateParents(directory string) error {
+func validateOwnerFileParents(directory, label string) error {
 	for current := filepath.Clean(directory); ; current = filepath.Dir(current) {
 		info, err := os.Stat(current)
 		if err != nil {
-			return fmt.Errorf("inspect managed owner config parent: %w", err)
+			return fmt.Errorf("inspect %s parent: %w", label, err)
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("managed owner config parent must be a directory")
+			return fmt.Errorf("%s parent must be a directory", label)
 		}
 		if info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0 {
-			return fmt.Errorf("managed owner config parent must not be writable by group or other users")
+			return fmt.Errorf("%s parent must not be writable by group or other users", label)
 		}
 		parent := filepath.Dir(current)
 		if parent == current {

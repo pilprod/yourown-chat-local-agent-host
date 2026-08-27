@@ -42,9 +42,10 @@ func productionDependencies() clientlocal.Dependencies {
 			PollInterval:     250 * time.Millisecond,
 			StopTimeout:      15 * time.Second,
 		},
-		Stdout:            os.Stdout,
-		Stderr:            os.Stderr,
-		LoadManagedConfig: managed.LoadConfig,
-		BuildManagedPlan:  managed.BuildPlan,
+		Stdout:             os.Stdout,
+		Stderr:             os.Stderr,
+		LoadManagedConfig:  managed.LoadConfig,
+		LoadClusterProfile: managed.LoadClusterProfile,
+		BuildManagedPlan:   managed.BuildPlan,
 	}
 }

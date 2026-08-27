@@ -29,8 +29,8 @@ var (
 	ErrRegistrationRevoked = errors.New("managed registration is revoked")
 
 	// ErrRegistrationClusterMismatch reports that durable credentials are bound
-	// to a different cluster profile from the AuthFlow using them.
-	ErrRegistrationClusterMismatch = errors.New("managed registration belongs to a different cluster profile")
+	// to a different cluster profile ID or revision from the AuthFlow using them.
+	ErrRegistrationClusterMismatch = errors.New("managed registration belongs to a different trusted cluster profile binding")
 )
 
 // The public external-provider wire contract bounds session credentials to 15
@@ -266,20 +266,21 @@ type RegistrationRepository interface {
 // authentication for one cluster profile. Do not copy an AuthFlow after first
 // use; its enrollment mutex serializes the preflight and one-shot exchange.
 type AuthFlow struct {
-	broker           AuthBroker
-	registrations    RegistrationRepository
-	clusterProfileID string
-	now              func() time.Time
+	broker                 AuthBroker
+	registrations          RegistrationRepository
+	clusterProfileID       string
+	clusterProfileRevision string
+	now                    func() time.Time
 
 	enrollmentMu sync.Mutex
 }
 
 // NewAuthFlow constructs an authentication flow using the local system clock.
-func NewAuthFlow(broker AuthBroker, registrations RegistrationRepository, clusterProfileID string) (*AuthFlow, error) {
-	return newAuthFlow(broker, registrations, clusterProfileID, time.Now)
+func NewAuthFlow(broker AuthBroker, registrations RegistrationRepository, clusterProfileID, clusterProfileRevision string) (*AuthFlow, error) {
+	return newAuthFlow(broker, registrations, clusterProfileID, clusterProfileRevision, time.Now)
 }
 
-func newAuthFlow(broker AuthBroker, registrations RegistrationRepository, clusterProfileID string, now func() time.Time) (*AuthFlow, error) {
+func newAuthFlow(broker AuthBroker, registrations RegistrationRepository, clusterProfileID, clusterProfileRevision string, now func() time.Time) (*AuthFlow, error) {
 	if broker == nil || registrations == nil || now == nil {
 		return nil, fmt.Errorf("managed authentication flow dependencies are incomplete")
 	}
@@ -287,11 +288,15 @@ func newAuthFlow(broker AuthBroker, registrations RegistrationRepository, cluste
 	if err != nil {
 		return nil, fmt.Errorf("managed authentication cluster profile ID: %w", err)
 	}
+	if err := validateClusterProfileRevision(clusterProfileRevision); err != nil {
+		return nil, fmt.Errorf("managed authentication cluster profile revision: %w", err)
+	}
 	return &AuthFlow{
-		broker:           broker,
-		registrations:    registrations,
-		clusterProfileID: parsedClusterID.String(),
-		now:              now,
+		broker:                 broker,
+		registrations:          registrations,
+		clusterProfileID:       parsedClusterID.String(),
+		clusterProfileRevision: clusterProfileRevision,
+		now:                    now,
 	}, nil
 }
 
@@ -352,7 +357,7 @@ func (flow *AuthFlow) Enroll(ctx context.Context, enrollmentCredential *Ephemera
 		return enrollmentPersistenceUncertain(fmt.Errorf("broker response contains an invalid refresh credential"))
 	}
 	defer zeroSecret(refreshCredential)
-	state, err := NewRegistrationState(result.RegistrationUID, flow.clusterProfileID, refreshCredential)
+	state, err := NewRegistrationState(result.RegistrationUID, flow.clusterProfileID, flow.clusterProfileRevision, refreshCredential)
 	if err != nil {
 		return enrollmentPersistenceUncertain(fmt.Errorf("validate accepted managed registration: %w", err))
 	}
@@ -382,11 +387,14 @@ func (flow *AuthFlow) MintSession(ctx context.Context) (SessionGrant, error) {
 	if err != nil {
 		return SessionGrant{}, fmt.Errorf("load managed registration for session: %w", err)
 	}
+	if err := validateRegistrationState(&state, true); err != nil {
+		return SessionGrant{}, fmt.Errorf("validate managed registration for session: %w", err)
+	}
 	if state.Revoked() {
 		return SessionGrant{}, ErrRegistrationRevoked
 	}
-	if state.ClusterProfileID != flow.clusterProfileID {
-		return SessionGrant{}, fmt.Errorf("%w: durable=%q requested=%q", ErrRegistrationClusterMismatch, state.ClusterProfileID, flow.clusterProfileID)
+	if state.ClusterProfileID != flow.clusterProfileID || state.ClusterProfileRevision != flow.clusterProfileRevision {
+		return SessionGrant{}, fmt.Errorf("%w: durable binding differs from the trusted profile", ErrRegistrationClusterMismatch)
 	}
 	refreshBytes, ok := state.RefreshCredential()
 	if !ok {

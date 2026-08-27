@@ -20,11 +20,12 @@ var ErrUsage = bydctl.ErrUsage
 
 // Dependencies separates BYD process effects from managed read-only planning.
 type Dependencies struct {
-	BYD               bydctl.Dependencies
-	Stdout            io.Writer
-	Stderr            io.Writer
-	LoadManagedConfig func(string) (managed.Config, error)
-	BuildManagedPlan  func(managed.Config) (managed.Plan, error)
+	BYD                bydctl.Dependencies
+	Stdout             io.Writer
+	Stderr             io.Writer
+	LoadManagedConfig  func(string) (managed.Config, error)
+	LoadClusterProfile func(string) (managed.ClusterProfile, error)
+	BuildManagedPlan   func(managed.Config) (managed.Plan, error)
 }
 
 // Execute dispatches one authority mode. It intentionally has no managed run,
@@ -73,7 +74,9 @@ func managedDoctor(ctx context.Context, arguments []string, deps Dependencies) e
 	flags := flag.NewFlagSet("client-local managed doctor", flag.ContinueOnError)
 	flags.SetOutput(deps.Stderr)
 	configPath := ""
+	clusterProfilePath := ""
 	flags.StringVar(&configPath, "config", "", "absolute owner-only managed capacity config")
+	flags.StringVar(&clusterProfilePath, "cluster-profile", "", "absolute owner-only managed cluster trust profile")
 	flags.Usage = func() { printManagedDoctorUsage(flags) }
 	if err := flags.Parse(arguments); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -87,11 +90,18 @@ func managedDoctor(ctx context.Context, arguments []string, deps Dependencies) e
 	if configPath == "" {
 		return fmt.Errorf("%w: --config is required", ErrUsage)
 	}
-	if deps.LoadManagedConfig == nil || deps.BuildManagedPlan == nil {
+	if clusterProfilePath == "" {
+		return fmt.Errorf("%w: --cluster-profile is required", ErrUsage)
+	}
+	if deps.LoadManagedConfig == nil || deps.LoadClusterProfile == nil || deps.BuildManagedPlan == nil {
 		return fmt.Errorf("client-local managed doctor dependencies are incomplete")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	profile, err := deps.LoadClusterProfile(clusterProfilePath)
+	if err != nil {
+		return fmt.Errorf("validate managed cluster profile: %w", err)
 	}
 	configured, err := deps.LoadManagedConfig(configPath)
 	if err != nil {
@@ -102,23 +112,21 @@ func managedDoctor(ctx context.Context, arguments []string, deps Dependencies) e
 		return fmt.Errorf("build managed advertised-capacity plan: %w", err)
 	}
 
-	fmt.Fprintf(deps.Stdout, "managed capacity config valid: version=%s capacities=%d advertised-slots=%d\n", configured.Version, plan.Capacities, len(plan.Slots))
-	fmt.Fprintln(deps.Stdout, "validation scope: owner capacity syntax, offered runtimes, local launcher policy, advertised slot bounds, and deterministic local paths")
-	fmt.Fprintln(deps.Stdout, "runtime readiness: not checked; no cluster desired state, executable selection, provider authentication, launcher startup, enrollment, or cluster connectivity was received or performed")
+	fmt.Fprintf(deps.Stdout, "managed configuration valid: cluster-profile-id=%s cluster-profile-revision=%s capacities=%d advertised-slots=%d\n", profile.ID(), profile.Revision(), plan.Capacities, len(plan.Slots))
 	return nil
 }
 
 func printUsage(output io.Writer) {
 	fmt.Fprintln(output, "Usage:")
 	fmt.Fprintln(output, "  client-local byd <doctor|run> [flags]")
-	fmt.Fprintln(output, "  client-local managed doctor --config <absolute-owner-only-path>")
+	fmt.Fprintln(output, "  client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>")
 }
 
 func printManagedUsage(output io.Writer) {
-	fmt.Fprintln(output, "Usage: client-local managed doctor --config <absolute-owner-only-path>")
+	fmt.Fprintln(output, "Usage: client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>")
 }
 
 func printManagedDoctorUsage(flags *flag.FlagSet) {
-	fmt.Fprintln(flags.Output(), "Usage: client-local managed doctor --config <absolute-owner-only-path>")
+	fmt.Fprintln(flags.Output(), "Usage: client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>")
 	flags.PrintDefaults()
 }
