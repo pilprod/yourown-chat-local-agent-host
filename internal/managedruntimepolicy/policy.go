@@ -561,6 +561,27 @@ func validateBoundRoots(capacities []Capacity, states map[string]*boundCapacityS
 			}
 		}
 	}
+	for _, capacity := range capacities {
+		executables := []string{}
+		if capacity.Native != nil {
+			executables = append(executables, capacity.Native.RuntimeExecutable, capacity.Native.ProviderExecutable)
+		}
+		if capacity.Docker != nil {
+			executables = append(executables, capacity.Docker.DockerExecutable)
+		}
+		for _, executable := range executables {
+			for _, root := range roots {
+				if root == executable || pathContains(root, executable) {
+					return fmt.Errorf("managed runtime policy capacity %q executable must be outside every agent-writable managed and provider boundary", capacity.ID)
+				}
+			}
+			for _, provider := range capacities {
+				if provider.ProviderHome == executable || pathContains(provider.ProviderHome, executable) {
+					return fmt.Errorf("managed runtime policy capacity %q executable must be outside every agent-writable managed and provider boundary", capacity.ID)
+				}
+			}
+		}
+	}
 	return nil
 }
 

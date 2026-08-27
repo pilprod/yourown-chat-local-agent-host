@@ -270,6 +270,30 @@ func TestBindRejectsMissingExtraMalformedAndOverlappingPlan(t *testing.T) {
 	if _, err := Bind(overlapPolicy, basePlan); err == nil || !strings.Contains(err.Error(), "must not overlap") {
 		t.Fatalf("Bind(overlapping provider/capacity roots) error = %v", err)
 	}
+
+	for _, test := range []struct {
+		name   string
+		mutate func(*policyDocument)
+	}{
+		{name: "native runtime executable in another workspace", mutate: func(document *policyDocument) {
+			document.Capacities[1].Native.RuntimeExecutable = filepath.Join(basePlan.Slots[0].WorkspaceDirectory, "client-local")
+		}},
+		{name: "provider executable in another slot", mutate: func(document *policyDocument) {
+			document.Capacities[1].Native.ProviderExecutable = filepath.Join(basePlan.Slots[0].SlotDirectory, "codex")
+		}},
+		{name: "docker executable in another provider home", mutate: func(document *policyDocument) {
+			document.Capacities[0].Docker.DockerExecutable = filepath.Join(providerRoot, "codex", "docker")
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			document := testDocumentAt(providerRoot)
+			test.mutate(&document)
+			policy := decodeDocument(t, document)
+			if _, err := Bind(policy, basePlan); err == nil || !strings.Contains(err.Error(), "outside every agent-writable") {
+				t.Fatalf("Bind(agent-writable executable) error = %v", err)
+			}
+		})
+	}
 }
 
 func TestBindValidatesScaledReadinessPortRangeAndUniqueness(t *testing.T) {
