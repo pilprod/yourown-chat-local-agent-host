@@ -36,7 +36,7 @@ client-local byd run \
 Runner validation, process behavior, environment allowlisting, and output are
 shared with `agent-hostctl`; only the launcher flag and its label differ.
 
-## Managed doctor, prepare, enrollment, and connection surfaces
+## Managed doctor, prepare, provider login, enrollment, and connection surfaces
 
 Validate the local capacity and trusted cluster profile without contacting the
 cluster:
@@ -78,6 +78,22 @@ invoke it implicitly. If a later path fails validation or the process is
 interrupted, already-created safe directories remain; prepare performs no
 rollback, deletion, chmod, or replacement, and a corrected invocation can be
 retried.
+
+Authenticate each prepared native slot only through the explicit owner command:
+
+```bash
+client-local managed provider login \
+  --config /absolute/private/path/managed.json \
+  --runtime-policy /absolute/private/path/runtime-policy.json \
+  --slot codex-native-0000
+```
+
+This command repeats authoritative config load, plan construction, policy load,
+and binding before selecting the exact slot. It accepts no ClusterProfile,
+Broker, state-root, workspace, provider-home, executable, launcher, or container
+override. `prepare`, `enroll`, and `connect` never invoke it automatically.
+Only a native slot is accepted; Docker authentication remains part of the
+separate, currently release-blocked container authority.
 
 Enroll once with a single-use credential supplied only through an owner-only
 file:
@@ -177,8 +193,10 @@ Unknown and duplicate fields are rejected. In particular, the document cannot
 contain a `runnerProfile`, instructions, skills, MCP definitions, memory/RAG
 bindings, credentials, environment variables, network endpoints, executable
 commands, arguments, enrollment tokens, or provider OAuth state. Provider
-authentication stays in private per-slot homes and remains owned by the user
-and provider CLI. Cluster-owned execution desired state arrives only over the
+configuration stays in private per-slot homes and remains owned by the user and
+provider CLI. Managed Codex forces file-backed per-slot authentication; Claude
+OAuth on macOS remains in the current user's shared Keychain. Cluster-owned
+execution desired state arrives only over the
 authenticated Substrate assignment channel; it is never inferred from this
 owner document. The old v2 and earlier shapes are rejected rather than
 reinterpreted.
@@ -240,27 +258,69 @@ production `managed connect`; the native-only binder rejects it until the
 release blockers below are resolved.
 
 `providerHome` is a base directory, not a shared login directory. Binding and
-the explicit prepare command append the deterministic slot ID, so the example derives
-`/absolute/private/path/provider-homes/codex/codex-native-0000`, then
-`codex-native-0001`, and so on. After prepare succeeds, authenticate every slot
-separately before allowing it to run:
+the explicit prepare command append the deterministic slot ID, so the example
+derives `/absolute/private/path/provider-homes/codex/codex-native-0000`, then
+`codex-native-0001`, and so on. After prepare succeeds, authenticate every
+native slot before allowing it to run:
 
 ```bash
-CODEX_HOME=/absolute/private/path/provider-homes/codex/codex-native-0000 \
-  /absolute/path/to/codex login --device-auth
+client-local managed provider login \
+  --config /absolute/private/path/managed.json \
+  --runtime-policy /absolute/private/path/runtime-policy.json \
+  --slot codex-native-0000
 ```
 
-For a Claude capacity, use its separately derived directory and the owner-pinned
-Claude executable:
+For Codex, the command starts the exact owner-pinned executable as `codex login`,
+sets `CODEX_HOME` to only that derived per-slot directory, and forces
+`cli_auth_credentials_store="file"`. Every later managed Codex new or resumed
+turn repeats the same override, while bundled model-catalog discovery remains
+credential-free. This prevents the CLI's `auto` setting from selecting a shared
+OS keyring and keeps the slot credential in `CODEX_HOME/auth.json`. The normal
+browser callback flow and the file/keyring behavior are documented by
+[OpenAI](https://learn.chatgpt.com/docs/auth). On a headless device, the owner
+may explicitly append `--device-auth`; it invokes `codex login --device-auth`,
+which OpenAI documents as a beta flow. The command does not infer headless mode
+or enable device auth automatically.
+
+The login child receives the operator's terminal streams directly. It permits
+only validated `CODEX_CA_CERTIFICATE`, `SSL_CERT_FILE`, and `SSL_CERT_DIR` paths,
+plus a small terminal, locale, and network allowlist. It never inherits
+`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CODEX_ACCESS_TOKEN`, Claude OAuth
+variables, Agent Host tokens, `KAGENT_*`, or managed activation values.
+
+For a Claude capacity, select its exact slot through the same command:
 
 ```bash
-CLAUDE_CONFIG_DIR=/absolute/private/path/provider-homes/claude/claude-native-0000 \
-  /absolute/path/to/claude auth login
+client-local managed provider login \
+  --config /absolute/private/path/managed.json \
+  --runtime-policy /absolute/private/path/runtime-policy.json \
+  --slot claude-native-0000
 ```
 
-The controller exposes only the selected slot home to its provider process. It
-never performs OAuth, copies a login, or shares one provider home between
-replicas; missing or unsafe homes fail closed.
+That starts the owner-pinned executable as `claude auth login` with the exact
+per-slot `CLAUDE_CONFIG_DIR`; `--device-auth` is rejected for Claude. On Linux,
+Claude stores `.credentials.json` below that config directory. On macOS,
+however, Claude stores OAuth credentials in the current user's Keychain, so
+multiple managed Claude slots under the same OS user share that Keychain
+identity even though their config directories remain separate. The CLI emits
+this warning before starting a macOS Claude login. Strong Claude credential
+isolation on macOS therefore requires separate OS users or another Anthropic-
+supported identity boundary. This local authorization flow does not claim or
+grant permission to redistribute a Claude-preinstalled image; Anthropic
+commercial terms remain a separate release gate. See Anthropic's
+[CLI reference](https://code.claude.com/docs/en/cli-usage) and
+[team authentication guidance](https://code.claude.com/docs/en/team).
+
+Provider stdout and stderr remain attached to the terminal and are never
+captured, parsed, or included in returned errors. The host validates only
+prepared directory and executable metadata and never enumerates or opens the
+provider-home contents. `CODEX_HOME/auth.json` contains access tokens and must
+remain a password-equivalent mode-`0600` secret: never inspect, commit, copy,
+log, paste into a ticket, or share it. The controller later exposes only the
+selected provider home to its provider process; it never performs OAuth, copies
+a login, or shares a file-backed provider home between replicas. Missing,
+symlinked, foreign-owned, or writable-by-other homes and executables fail
+closed.
 
 ## Managed runtime domain contract
 
@@ -401,9 +461,11 @@ shell, and termination targets its complete process group. Native CPU or memory
 limits are rejected because this launcher does not yet enforce them. The slot,
 workspace, and provider-home directories must be owned by the current user,
 must not be group/world writable, and must have a safe parent chain. The
-`codex` or `claude` private home must already contain a valid owner-created
-provider login; the controller neither performs OAuth nor copies credentials.
-Only the selected provider home is exposed to the child. A host-process crash
+selected provider identity must already be authorized by the owner; the
+controller neither performs OAuth nor copies credentials. Codex uses its
+file-backed private home, Linux Claude uses its config-home credential file,
+and macOS Claude uses the current user's shared Keychain identity. Only the
+selected provider home is exposed to the child. A host-process crash
 can still leave a native child group without a durable, safely verifiable
 owner lease; managed native launch is therefore not restart-safe until that
 lease/supervisor contract is implemented. The loopback nonce prevents a new

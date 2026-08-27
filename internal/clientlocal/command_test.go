@@ -16,6 +16,7 @@ import (
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/bydctl"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managed"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedprepare"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedproviderlogin"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimepolicy"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
@@ -158,6 +159,93 @@ func TestManagedPrepareRequiresOnlyExplicitOwnerInputsAndRejectsPathOverrides(t 
 		{arguments: []string{"managed", "prepare", "--provider-home", "/cluster/value"}, want: "flag provided but not defined: -provider-home"},
 		{arguments: []string{"managed", "prepare", "--cluster-profile", "/owner/profile"}, want: "flag provided but not defined: -cluster-profile"},
 		{arguments: []string{"managed", "prepare", "--launcher", "native"}, want: "flag provided but not defined: -launcher"},
+	} {
+		stdout := &bytes.Buffer{}
+		stderr := &bytes.Buffer{}
+		err := Execute(context.Background(), test.arguments, testDependencies(t.TempDir(), stdout, stderr))
+		if !errors.Is(err, ErrUsage) || !strings.Contains(err.Error(), test.want) {
+			t.Fatalf("Execute(%v) error = %v, want %q", test.arguments, err, test.want)
+		}
+	}
+}
+
+func TestManagedProviderLoginBindsExactOwnerSlotAndInteractiveStreams(t *testing.T) {
+	directory := t.TempDir()
+	configPath := filepath.Join(directory, "managed.json")
+	runtimePolicyPath := filepath.Join(directory, "runtime-policy.json")
+	capacityRoot := filepath.Join(directory, "capacity")
+	providerRoot := filepath.Join(directory, "provider-homes", "codex")
+	writeOwnerJSON(t, configPath, managed.Config{
+		Version: managed.ConfigVersionV3,
+		Capacities: []managed.Capacity{{
+			ID: "codex-native", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative,
+			SlotProfileID: "codex-native", Slots: 2, Root: capacityRoot,
+		}},
+	})
+	writeOwnerJSON(t, runtimePolicyPath, map[string]any{
+		"version": "v1",
+		"capacities": []any{map[string]any{
+			"id": "codex-native", "launcher": "native",
+			"image":        "registry.example/client-local@sha256:" + strings.Repeat("a", 64),
+			"providerHome": providerRoot, "stopTimeoutSeconds": 30,
+			"native": map[string]any{
+				"runtimeExecutable": "/opt/yourown-chat/client-local", "providerExecutable": "/opt/codex/codex",
+				"fixedArgs": []string{"managed", "runtime", "serve"}, "readinessPortBase": 18080,
+			},
+		}},
+	})
+	stdin := strings.NewReader("interactive")
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
+	deps := testDependencies(directory, stdout, stderr)
+	deps.Stdin = stdin
+	deps.BYD = bydctl.Dependencies{}
+	called := false
+	deps.LoginManagedProvider = func(ctx context.Context, request managedproviderlogin.Request) error {
+		called = true
+		if ctx == nil || request.SlotID != "codex-native-0001" || !request.DeviceAuth || len(request.BoundPlan.Slots) != 2 {
+			t.Fatalf("managed provider login request = %#v", request)
+		}
+		slot := request.BoundPlan.Slots[1]
+		if slot.ID != request.SlotID || slot.ProviderHome != filepath.Join(providerRoot, request.SlotID) ||
+			slot.Native == nil || slot.Native.ProviderExecutable != "/opt/codex/codex" {
+			t.Fatalf("bound exact slot = %#v", slot)
+		}
+		if request.Streams.Stdin != stdin || request.Streams.Stdout != stdout || request.Streams.Stderr != stderr {
+			t.Fatal("CLI did not pass inherited interactive streams")
+		}
+		return nil
+	}
+
+	if err := Execute(context.Background(), []string{
+		"managed", "provider", "login", "--config", configPath, "--runtime-policy", runtimePolicyPath,
+		"--slot", "codex-native-0001", "--device-auth",
+	}, deps); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("managed provider login dependency was not called")
+	}
+	if stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("CLI added or captured provider output: stdout %q stderr %q", stdout.String(), stderr.String())
+	}
+}
+
+func TestManagedProviderLoginRequiresOwnerInputsAndRejectsClusterOrPathOverrides(t *testing.T) {
+	for _, test := range []struct {
+		arguments []string
+		want      string
+	}{
+		{arguments: []string{"managed", "provider", "login"}, want: "--config is required"},
+		{arguments: []string{"managed", "provider", "login", "--config", "/owner/config"}, want: "--runtime-policy is required"},
+		{arguments: []string{"managed", "provider", "login", "--config", "/owner/config", "--runtime-policy", "/owner/policy"}, want: "--slot is required"},
+		{arguments: []string{"managed", "provider", "login", "--cluster-profile", "/cluster/profile"}, want: "flag provided but not defined: -cluster-profile"},
+		{arguments: []string{"managed", "provider", "login", "--state-root", "/cluster/state"}, want: "flag provided but not defined: -state-root"},
+		{arguments: []string{"managed", "provider", "login", "--workspace", "/cluster/workspace"}, want: "flag provided but not defined: -workspace"},
+		{arguments: []string{"managed", "provider", "login", "--provider-home", "/cluster/home"}, want: "flag provided but not defined: -provider-home"},
+		{arguments: []string{"managed", "provider", "login", "--provider-executable", "/cluster/codex"}, want: "flag provided but not defined: -provider-executable"},
+		{arguments: []string{"managed", "provider", "login", "--launcher", "native"}, want: "flag provided but not defined: -launcher"},
+		{arguments: []string{"managed", "provider", "login", "--container"}, want: "flag provided but not defined: -container"},
 	} {
 		stdout := &bytes.Buffer{}
 		stderr := &bytes.Buffer{}
@@ -480,6 +568,7 @@ func TestHelpDescribesAuthorityModesAndExplicitEnrollment(t *testing.T) {
 		"  client-local byd <doctor|run> [flags]\n" +
 		"  client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>\n" +
 		"  client-local managed prepare --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path>\n" +
+		"  client-local managed provider login --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --slot <exact-id> [--device-auth]\n" +
 		"  client-local managed enroll --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>\n" +
 		"  client-local managed connect --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory>\n" +
 		"  client-local managed runtime serve --listen <loopback-ip:port> [--container]\n"
@@ -501,6 +590,7 @@ func testDependencies(workingDirectory string, stdout, stderr *bytes.Buffer) Dep
 			PollInterval: time.Millisecond,
 			StopTimeout:  time.Second,
 		},
+		Stdin:                    strings.NewReader(""),
 		Stdout:                   stdout,
 		Stderr:                   stderr,
 		LoadManagedConfig:        managed.LoadConfig,
@@ -510,6 +600,9 @@ func testDependencies(workingDirectory string, stdout, stderr *bytes.Buffer) Dep
 		BindManagedRuntimePolicy: managedruntimepolicy.Bind,
 		PrepareManaged: func(context.Context, managed.Plan, managedruntimepolicy.Policy) (managedprepare.Result, error) {
 			return managedprepare.Result{}, errors.New("unexpected managed prepare")
+		},
+		LoginManagedProvider: func(context.Context, managedproviderlogin.Request) error {
+			return errors.New("unexpected managed provider login")
 		},
 		LoadEnrollmentCredential: func(string) (*managed.EphemeralCredential, error) {
 			return nil, errors.New("unexpected enrollment credential load")

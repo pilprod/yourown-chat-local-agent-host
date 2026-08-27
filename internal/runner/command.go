@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"sync"
@@ -23,6 +24,13 @@ type Command struct {
 	Arguments   []string
 	Directory   string
 	Environment []string
+	// Stdin, Stdout, and Stderr are optional direct child streams used only by
+	// Start. Run remains a bounded, machine-readable probe surface and ignores
+	// these fields. Callers that set the streams must not also treat process
+	// output as structured lifecycle data.
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
 }
 
 // CommandResult contains only stdout required for machine-readable lifecycle
@@ -100,6 +108,9 @@ func (e *OSExecutor) Start(ctx context.Context, command Command) (Process, error
 	cmd := exec.Command(command.Path, command.Arguments...)
 	cmd.Dir = command.Directory
 	cmd.Env = cloneStrings(command.Environment)
+	cmd.Stdin = command.Stdin
+	cmd.Stdout = command.Stdout
+	cmd.Stderr = command.Stderr
 	configureProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrCommandFailed, err)

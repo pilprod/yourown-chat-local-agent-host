@@ -243,11 +243,7 @@ func NewManagedRuntimeServer(config ManagedRuntimeConfig) (*ManagedRuntimeServer
 	if !managedActivationPattern.MatchString(config.Activation) {
 		return nil, fmt.Errorf("managed runtime activation identity is invalid")
 	}
-	bridgeConfig := Config{
-		Workspace: config.Workspace, StateFile: config.StateFile, TurnTimeout: 30 * time.Minute,
-		CodexBinary: config.CodexBinary, CodexSandbox: config.CodexSandbox,
-		ClaudeBinary: config.ClaudeBinary, ClaudePermissionMode: config.ClaudePermissionMode,
-	}
+	bridgeConfig := managedBridgeConfig(config)
 	var adapter AgentAdapter
 	var catalog executionCatalog
 	var err error
@@ -275,6 +271,15 @@ func NewManagedRuntimeServer(config ManagedRuntimeConfig) (*ManagedRuntimeServer
 		return nil, err
 	}
 	return newManagedRuntimeServer(config, adapter, catalog)
+}
+
+func managedBridgeConfig(config ManagedRuntimeConfig) Config {
+	return Config{
+		Workspace: config.Workspace, StateFile: config.StateFile, TurnTimeout: 30 * time.Minute,
+		CodexBinary: config.CodexBinary, CodexSandbox: config.CodexSandbox,
+		managedCodexFileCredentials: true,
+		ClaudeBinary:                config.ClaudeBinary, ClaudePermissionMode: config.ClaudePermissionMode,
+	}
 }
 
 func newManagedRuntimeServer(config ManagedRuntimeConfig, adapter AgentAdapter, catalog executionCatalog) (*ManagedRuntimeServer, error) {

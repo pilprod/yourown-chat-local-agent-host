@@ -18,6 +18,7 @@ import (
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedbinding"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedconnect"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedprepare"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedproviderlogin"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntime"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimeapp"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimepolicy"
@@ -50,6 +51,7 @@ func productionDependencies() clientlocal.Dependencies {
 			PollInterval:     250 * time.Millisecond,
 			StopTimeout:      15 * time.Second,
 		},
+		Stdin:                    os.Stdin,
 		Stdout:                   os.Stdout,
 		Stderr:                   os.Stderr,
 		LoadManagedConfig:        managed.LoadConfig,
@@ -58,6 +60,11 @@ func productionDependencies() clientlocal.Dependencies {
 		LoadManagedRuntimePolicy: managedruntimepolicy.Load,
 		BindManagedRuntimePolicy: managedruntimepolicy.Bind,
 		PrepareManaged:           managedprepare.Prepare,
+		LoginManagedProvider: func(ctx context.Context, request managedproviderlogin.Request) error {
+			return managedproviderlogin.Login(ctx, request, managedproviderlogin.Dependencies{
+				Executor: runner.NewOSExecutor(), LookupEnv: os.LookupEnv,
+			})
+		},
 		LoadEnrollmentCredential: managed.LoadEnrollmentCredential,
 		RunManagedRuntime:        managedruntimeapp.Execute,
 		EnrollManaged:            enrollManaged,

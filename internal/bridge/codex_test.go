@@ -26,6 +26,34 @@ func TestCodexArgumentsIncludeExecutionOptionsBeforeResumeID(t *testing.T) {
 	}
 }
 
+func TestManagedCodexArgumentsPinFileCredentialStoreForNewAndResume(t *testing.T) {
+	adapter := &codexAdapter{sandbox: "workspace-write", managedFileCredentials: true}
+	for _, test := range []struct {
+		name      string
+		previous  string
+		wantStart []string
+	}{
+		{name: "new", wantStart: []string{"exec", "--config", `cli_auth_credentials_store="file"`}},
+		{name: "resume", previous: "session-id", wantStart: []string{"exec", "resume", "--config", `cli_auth_credentials_store="file"`}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			arguments := adapter.args(test.previous, "/tmp/output", executionOptions{})
+			if len(arguments) < len(test.wantStart) || !reflect.DeepEqual(arguments[:len(test.wantStart)], test.wantStart) {
+				t.Fatalf("args = %#v, want prefix %#v", arguments, test.wantStart)
+			}
+		})
+	}
+}
+
+func TestManagedBridgeConfigForcesFileCredentialsWithoutChangingBYD(t *testing.T) {
+	if configured := managedBridgeConfig(ManagedRuntimeConfig{}); !configured.managedCodexFileCredentials {
+		t.Fatal("managed runtime did not force the Codex file credential store")
+	}
+	if configured := (Config{}); configured.managedCodexFileCredentials {
+		t.Fatal("ordinary BYD config unexpectedly forced managed Codex credentials")
+	}
+}
+
 func TestCodexDeveloperInstructionIsSeparateFromUserStdin(t *testing.T) {
 	adapter := &codexAdapter{sandbox: "workspace-write", developerInstruction: "Policy from kagent"}
 	args := adapter.args("", "/tmp/output", executionOptions{})

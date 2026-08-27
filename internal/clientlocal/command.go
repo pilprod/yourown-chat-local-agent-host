@@ -13,6 +13,7 @@ import (
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/bydctl"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managed"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedprepare"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedproviderlogin"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimepolicy"
 )
 
@@ -23,6 +24,7 @@ var ErrUsage = bydctl.ErrUsage
 // local preparation, enrollment, and connection effects.
 type Dependencies struct {
 	BYD                      bydctl.Dependencies
+	Stdin                    io.Reader
 	Stdout                   io.Writer
 	Stderr                   io.Writer
 	LoadManagedConfig        func(string) (managed.Config, error)
@@ -31,6 +33,7 @@ type Dependencies struct {
 	LoadManagedRuntimePolicy func(string) (managedruntimepolicy.Policy, error)
 	BindManagedRuntimePolicy func(managedruntimepolicy.Policy, managed.Plan) (managedruntimepolicy.BoundPlan, error)
 	PrepareManaged           func(context.Context, managed.Plan, managedruntimepolicy.Policy) (managedprepare.Result, error)
+	LoginManagedProvider     func(context.Context, managedproviderlogin.Request) error
 	LoadEnrollmentCredential func(string) (*managed.EphemeralCredential, error)
 	EnrollManaged            func(context.Context, managed.ClusterProfile, string, managed.Plan, managedruntimepolicy.Policy, *managed.EphemeralCredential) error
 	ConnectManaged           func(context.Context, managed.ClusterProfile, string, managed.Plan, managedruntimepolicy.Policy) error
@@ -72,6 +75,8 @@ func executeManaged(ctx context.Context, arguments []string, deps Dependencies) 
 		return managedDoctor(ctx, arguments[1:], deps)
 	case "prepare":
 		return managedPrepare(ctx, arguments[1:], deps)
+	case "provider":
+		return managedProvider(ctx, arguments[1:], deps)
 	case "enroll":
 		return managedEnroll(ctx, arguments[1:], deps)
 	case "connect":
@@ -88,6 +93,86 @@ func executeManaged(ctx context.Context, arguments []string, deps Dependencies) 
 		printManagedUsage(deps.Stderr)
 		return fmt.Errorf("%w: unknown managed command %q", ErrUsage, arguments[0])
 	}
+}
+
+func managedProvider(ctx context.Context, arguments []string, deps Dependencies) error {
+	if len(arguments) == 0 {
+		printManagedProviderUsage(deps.Stderr)
+		return ErrUsage
+	}
+	switch arguments[0] {
+	case "login":
+		return managedProviderLogin(ctx, arguments[1:], deps)
+	case "help", "-h", "--help":
+		printManagedProviderUsage(deps.Stdout)
+		return nil
+	default:
+		printManagedProviderUsage(deps.Stderr)
+		return fmt.Errorf("%w: unknown managed provider command %q", ErrUsage, arguments[0])
+	}
+}
+
+func managedProviderLogin(ctx context.Context, arguments []string, deps Dependencies) error {
+	flags := flag.NewFlagSet("client-local managed provider login", flag.ContinueOnError)
+	flags.SetOutput(deps.Stderr)
+	configPath := ""
+	runtimePolicyPath := ""
+	slotID := ""
+	deviceAuth := false
+	flags.StringVar(&configPath, "config", "", "absolute owner-only managed capacity config")
+	flags.StringVar(&runtimePolicyPath, "runtime-policy", "", "absolute owner-only managed runtime policy")
+	flags.StringVar(&slotID, "slot", "", "exact owner-configured managed slot ID")
+	flags.BoolVar(&deviceAuth, "device-auth", false, "use Codex beta device-code login instead of the browser callback")
+	flags.Usage = func() { printManagedProviderLoginUsage(flags) }
+	if err := flags.Parse(arguments); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return fmt.Errorf("%w: %v", ErrUsage, err)
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("%w: unexpected positional arguments", ErrUsage)
+	}
+	for _, required := range []struct{ name, value string }{
+		{name: "--config", value: configPath},
+		{name: "--runtime-policy", value: runtimePolicyPath},
+		{name: "--slot", value: slotID},
+	} {
+		if required.value == "" {
+			return fmt.Errorf("%w: %s is required", ErrUsage, required.name)
+		}
+	}
+	if deps.Stdin == nil || deps.LoadManagedConfig == nil || deps.BuildManagedPlan == nil ||
+		deps.LoadManagedRuntimePolicy == nil || deps.BindManagedRuntimePolicy == nil || deps.LoginManagedProvider == nil {
+		return fmt.Errorf("client-local managed provider login dependencies are incomplete")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	configured, err := deps.LoadManagedConfig(configPath)
+	if err != nil {
+		return fmt.Errorf("validate managed owner config: %w", err)
+	}
+	plan, err := deps.BuildManagedPlan(configured)
+	if err != nil {
+		return fmt.Errorf("build managed advertised-capacity plan: %w", err)
+	}
+	policy, err := deps.LoadManagedRuntimePolicy(runtimePolicyPath)
+	if err != nil {
+		return fmt.Errorf("validate managed runtime policy: %w", err)
+	}
+	bound, err := deps.BindManagedRuntimePolicy(policy, plan)
+	if err != nil {
+		return fmt.Errorf("bind managed runtime policy: %w", err)
+	}
+	request := managedproviderlogin.Request{
+		BoundPlan: bound, SlotID: slotID, DeviceAuth: deviceAuth,
+		Streams: managedproviderlogin.Streams{Stdin: deps.Stdin, Stdout: deps.Stdout, Stderr: deps.Stderr},
+	}
+	if err := deps.LoginManagedProvider(ctx, request); err != nil {
+		return fmt.Errorf("run managed provider login: %w", err)
+	}
+	return nil
 }
 
 func managedPrepare(ctx context.Context, arguments []string, deps Dependencies) error {
@@ -336,6 +421,7 @@ func printUsage(output io.Writer) {
 	fmt.Fprintln(output, "  client-local byd <doctor|run> [flags]")
 	fmt.Fprintln(output, "  client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>")
 	fmt.Fprintln(output, "  client-local managed prepare --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path>")
+	fmt.Fprintln(output, "  client-local managed provider login --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --slot <exact-id> [--device-auth]")
 	fmt.Fprintln(output, "  client-local managed enroll --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>")
 	fmt.Fprintln(output, "  client-local managed connect --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory>")
 	fmt.Fprintln(output, "  client-local managed runtime serve --listen <loopback-ip:port> [--container]")
@@ -345,6 +431,7 @@ func printManagedUsage(output io.Writer) {
 	fmt.Fprintln(output, "Usage:")
 	fmt.Fprintln(output, "  client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>")
 	fmt.Fprintln(output, "  client-local managed prepare --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path>")
+	fmt.Fprintln(output, "  client-local managed provider login --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --slot <exact-id> [--device-auth]")
 	fmt.Fprintln(output, "  client-local managed enroll --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>")
 	fmt.Fprintln(output, "  client-local managed connect --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory>")
 	fmt.Fprintln(output, "  client-local managed runtime serve --listen <loopback-ip:port> [--container]")
@@ -357,6 +444,16 @@ func printManagedDoctorUsage(flags *flag.FlagSet) {
 
 func printManagedPrepareUsage(flags *flag.FlagSet) {
 	fmt.Fprintln(flags.Output(), "Usage: client-local managed prepare --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path>")
+	flags.PrintDefaults()
+}
+
+func printManagedProviderUsage(output io.Writer) {
+	fmt.Fprintln(output, "Usage:")
+	fmt.Fprintln(output, "  client-local managed provider login --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --slot <exact-id> [--device-auth]")
+}
+
+func printManagedProviderLoginUsage(flags *flag.FlagSet) {
+	fmt.Fprintln(flags.Output(), "Usage: client-local managed provider login --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --slot <exact-id> [--device-auth]")
 	flags.PrintDefaults()
 }
 

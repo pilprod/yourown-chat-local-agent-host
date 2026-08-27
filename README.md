@@ -71,9 +71,9 @@ choice `--launcher native|docker`; the legacy
 `agent-hostctl --mode native|docker` contract remains unchanged.
 
 The managed surface now exposes read-only `doctor`, explicit owner-authorized
-`prepare`, single-use `enroll`, and long-lived `connect`. Prepare is the only
-managed command that creates capacity, slot, workspace, and provider-home
-directories:
+`prepare` and per-slot `provider login`, single-use `enroll`, and long-lived
+`connect`. Prepare is the only managed command that creates capacity, slot,
+workspace, and provider-home directories:
 
 ```bash
 client-local managed prepare \
@@ -84,7 +84,28 @@ client-local managed prepare \
 It binds those two owner-only documents before filesystem access, never accepts
 paths from the cluster, and never reads or copies provider login state. Existing
 symlinks, foreign ownership, or unsafe permissions fail without chmod or
-replacement. Production `managed connect` is wired for owner-configured native
+replacement. Authenticate one prepared native slot with the exact provider
+executable and private home already bound by those documents:
+
+```bash
+client-local managed provider login \
+  --config /absolute/private/path/managed.json \
+  --runtime-policy /absolute/private/path/runtime-policy.json \
+  --slot codex-native-0000
+```
+
+For a headless Codex device, append `--device-auth` explicitly; that beta flow
+is never selected automatically. A Claude slot invokes `claude auth login` and
+rejects `--device-auth`. This owner-only command has no ClusterProfile or
+Broker input, never runs from `connect`, and attaches the provider directly to
+the operator terminal without capturing its output. See the
+[official OpenAI authentication documentation](https://learn.chatgpt.com/docs/auth).
+Managed Codex login and every later managed Codex turn force file credential
+storage, so `auth.json` stays below that slot's `CODEX_HOME` instead of falling
+back to a shared OS keyring. Treat it as a password-equivalent mode-`0600`
+secret: never inspect, commit, copy, log, or share it.
+
+Production `managed connect` is wired for owner-configured native
 slots: it opens one outbound TLS-authenticated Broker
 `Connect` stream, constructs the exact slot controllers only after Broker
 `Ready`, serves lifecycle and Actor-ingress channels, and drains every
@@ -153,13 +174,20 @@ chmod 700 \
 
 The slot-directory basename must equal `--instance-id`. Its derived
 `sessions.json`, `codex/`, and `claude/` paths isolate host state and local
-client authentication from every other native slot. Authenticate the installed
-clients against those dedicated homes before starting the slot:
+client configuration from every other native slot. Codex authentication is
+isolated only when its credential store is forced to `file`; Claude OAuth on
+macOS remains shared through the current OS user's Keychain. Authenticate the
+installed clients before starting the slot:
 
 ```bash
-CODEX_HOME="${agent_slot_directory}/codex" codex login --device-auth
+CODEX_HOME="${agent_slot_directory}/codex" \
+  codex login --config 'cli_auth_credentials_store="file"'
 CLAUDE_CONFIG_DIR="${agent_slot_directory}/claude" claude auth login
 ```
+
+The normal Codex flow is `codex login`; use `--device-auth` only as an explicit
+beta/headless choice. The managed command above sets the isolated home and
+file credential-store override itself.
 
 For a Docker slot, the existing owner-only environment file remains the
 Compose configuration source. The manager pins both `AGENT_HOST_WORKSPACE` and

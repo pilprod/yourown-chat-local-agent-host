@@ -75,6 +75,16 @@ disclosure timeline with the reporter.
   unsafe existing modes fail closed; the command never chmods, replaces, or
   deletes an unsafe path. A failure can leave only the safe directories already
   created, which may be revalidated by a later explicit retry.
+- Run `client-local managed provider login` only as an interactive device-owner
+  action after `prepare`. It rebinds both owner documents, selects one exact
+  native slot, fixes the provider executable and home, and inherits only direct
+  terminal streams plus a minimal allowlisted environment. The command has no
+  cluster profile or Broker path, and `connect` never invokes it. Managed Codex
+  login and turns force file credential storage below the per-slot `CODEX_HOME`;
+  keep `auth.json` mode `0600` and treat it like a password. Never inspect,
+  copy, log, or persist provider credential contents. On macOS, Claude OAuth
+  remains in the current OS user's Keychain and is therefore shared across that
+  user's managed Claude slots despite separate `CLAUDE_CONFIG_DIR` paths.
 - Build managed Broker TLS only from the validated ClusterProfile. The derived
   transport has no insecure/skip-verification path, uses TLS 1.2 or newer, and
   must not be formatted or serialized to reveal its endpoint, SNI, or CA

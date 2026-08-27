@@ -40,7 +40,8 @@ func TestFinishEnrollmentPreservesFailureAndMarksPostSuccessCleanupNonRetryable(
 func TestProductionDependenciesWireBothAuthoritySurfaces(t *testing.T) {
 	dependencies := productionDependencies()
 	if dependencies.BYD.Executor == nil || dependencies.EnrollManaged == nil || dependencies.ConnectManaged == nil ||
-		dependencies.LoadManagedRuntimePolicy == nil || dependencies.BindManagedRuntimePolicy == nil || dependencies.PrepareManaged == nil {
+		dependencies.LoadManagedRuntimePolicy == nil || dependencies.BindManagedRuntimePolicy == nil || dependencies.PrepareManaged == nil ||
+		dependencies.Stdin == nil || dependencies.LoginManagedProvider == nil {
 		t.Fatal("production dependencies do not wire both BYD and managed authority surfaces")
 	}
 }

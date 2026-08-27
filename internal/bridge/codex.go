@@ -15,11 +15,12 @@ import (
 )
 
 type codexAdapter struct {
-	binary               string
-	workspace            string
-	sandbox              string
-	developerInstruction string
-	catalog              executionCatalog
+	binary                 string
+	workspace              string
+	sandbox                string
+	developerInstruction   string
+	catalog                executionCatalog
+	managedFileCredentials bool
 }
 
 func newCodexAdapter(cfg Config) (*codexAdapter, error) {
@@ -27,7 +28,10 @@ func newCodexAdapter(cfg Config) (*codexAdapter, error) {
 	if err != nil {
 		return nil, err
 	}
-	adapter := &codexAdapter{binary: binary, workspace: cfg.Workspace, sandbox: cfg.CodexSandbox}
+	adapter := &codexAdapter{
+		binary: binary, workspace: cfg.Workspace, sandbox: cfg.CodexSandbox,
+		managedFileCredentials: cfg.managedCodexFileCredentials,
+	}
 	adapter.catalog = loadCodexCatalog(binary, cfg.Workspace, cfg.CodexAllowedModels)
 	return adapter, nil
 }
@@ -85,7 +89,8 @@ func readFileLimited(path string, limit int) ([]byte, error) {
 
 func (a *codexAdapter) args(previousSessionID, outputPath string, options executionOptions) []string {
 	if previousSessionID != "" {
-		args := appendCodexExecutionOptions([]string{"exec", "resume"}, options)
+		args := appendManagedCodexCredentialStore([]string{"exec", "resume"}, a.managedFileCredentials)
+		args = appendCodexExecutionOptions(args, options)
 		args = appendCodexDeveloperInstruction(args, a.developerInstruction)
 		if a.sandbox == "danger-full-access" {
 			args = append(args, "--dangerously-bypass-approvals-and-sandbox")
@@ -93,7 +98,8 @@ func (a *codexAdapter) args(previousSessionID, outputPath string, options execut
 		return append(args, "--json", "--output-last-message", outputPath, previousSessionID, "-")
 	}
 
-	args := appendCodexExecutionOptions([]string{"exec"}, options)
+	args := appendManagedCodexCredentialStore([]string{"exec"}, a.managedFileCredentials)
+	args = appendCodexExecutionOptions(args, options)
 	args = appendCodexDeveloperInstruction(args, a.developerInstruction)
 	args = append(args, "--json", "--color", "never")
 	switch a.sandbox {
@@ -110,6 +116,13 @@ func (a *codexAdapter) args(previousSessionID, outputPath string, options execut
 		args = append(args, "--sandbox", a.sandbox)
 	}
 	return append(args, "--output-last-message", outputPath, "-")
+}
+
+func appendManagedCodexCredentialStore(args []string, enabled bool) []string {
+	if !enabled {
+		return args
+	}
+	return append(args, "--config", `cli_auth_credentials_store="file"`)
 }
 
 func appendCodexDeveloperInstruction(args []string, instruction string) []string {
