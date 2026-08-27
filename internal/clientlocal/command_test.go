@@ -15,6 +15,7 @@ import (
 
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/bydctl"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managed"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimepolicy"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
 )
@@ -47,6 +48,35 @@ func TestBYDDelegatesToSharedRunnerWithLauncherFlag(t *testing.T) {
 	err = Execute(context.Background(), []string{"byd", "doctor", "--mode", "native"}, deps)
 	if !errors.Is(err, ErrUsage) || !strings.Contains(err.Error(), "flag provided but not defined: -mode") {
 		t.Fatalf("Execute(--mode) error = %v", err)
+	}
+}
+
+func TestBYDDoesNotRequireOrAutoDetectManagedAuthority(t *testing.T) {
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
+	workspace := t.TempDir()
+	slot := makeBYDSlot(t, "agent-01")
+	deps := testDependencies(workspace, stdout, stderr)
+	deps.LoadManagedConfig = nil
+	deps.LoadClusterProfile = nil
+	deps.BuildManagedPlan = nil
+	deps.LoadManagedRuntimePolicy = nil
+	deps.BindManagedRuntimePolicy = nil
+	deps.LoadEnrollmentCredential = nil
+	deps.EnrollManaged = nil
+	deps.ConnectManaged = nil
+	deps.RunManagedRuntime = nil
+	t.Setenv("YOUROWN_CHAT_MANAGED_ACTIVATION", "sha256:"+strings.Repeat("a", 64))
+	t.Setenv("KAGENT_CONFIG_JSON", `{"version":"v2"}`)
+
+	if err := Execute(context.Background(), []string{
+		"byd", "doctor", "--launcher", "native", "--instance-id", "agent-01",
+		"--workspace", workspace, "--slot-directory", slot,
+	}, deps); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), "runner valid: launcher=native") || strings.Contains(stdout.String(), "managed") {
+		t.Fatalf("BYD authority changed by managed ambient state: %q", stdout.String())
 	}
 }
 
@@ -101,7 +131,7 @@ func TestManagedDoctorValidatesPlanWithoutClaimingRuntimeReadiness(t *testing.T)
 }
 
 func TestManagedSurfaceRejectsUnimplementedCommands(t *testing.T) {
-	for _, command := range []string{"run", "connect", "scale"} {
+	for _, command := range []string{"run", "scale"} {
 		t.Run(command, func(t *testing.T) {
 			stdout := &bytes.Buffer{}
 			stderr := &bytes.Buffer{}
@@ -114,6 +144,87 @@ func TestManagedSurfaceRejectsUnimplementedCommands(t *testing.T) {
 				t.Fatalf("managed surface advertises a placeholder: %q", combined)
 			}
 		})
+	}
+}
+
+func TestManagedConnectBuildsOwnerPlanAndDelegatesWithoutBYD(t *testing.T) {
+	directory := t.TempDir()
+	configPath := filepath.Join(directory, "managed.json")
+	clusterProfilePath := filepath.Join(directory, "cluster-profile.json")
+	runtimePolicyPath := filepath.Join(directory, "runtime-policy.json")
+	stateRoot := filepath.Join(directory, "registration")
+	writeOwnerJSON(t, configPath, managed.Config{
+		Version: managed.ConfigVersionV3,
+		Capacities: []managed.Capacity{{
+			ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeDocker,
+			SlotProfileID: "codex-docker", Slots: 2, Root: filepath.Join(directory, "capacity"),
+		}},
+	})
+	writeOwnerJSON(t, clusterProfilePath, map[string]any{
+		"version": "v1", "id": "cluster-01", "brokerEndpoint": "https://broker.example.com",
+		"tls": map[string]any{"trustMode": "system-roots"},
+	})
+	writeOwnerJSON(t, runtimePolicyPath, map[string]any{
+		"version": "v1",
+		"capacities": []any{map[string]any{
+			"id": "codex", "launcher": "docker",
+			"image":        "europe-west3-docker.pkg.dev/yourown-chat/docker-public/client-local@sha256:" + strings.Repeat("a", 64),
+			"providerHome": filepath.Join(directory, "provider-homes", "codex"), "stopTimeoutSeconds": 30,
+			"docker": map[string]any{"dockerExecutable": "/usr/local/bin/docker", "network": "bridge"},
+		}},
+	})
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
+	deps := testDependencies(directory, stdout, stderr)
+	deps.BYD = bydctl.Dependencies{}
+	called := false
+	deps.ConnectManaged = func(ctx context.Context, profile managed.ClusterProfile, root string, plan managed.Plan, policy managedruntimepolicy.Policy) error {
+		called = true
+		bound, err := managedruntimepolicy.Bind(policy, plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ctx == nil || profile.ID() != "cluster-01" || root != stateRoot || plan.Capacities != 1 || len(plan.Slots) != 2 || len(bound.Slots) != 2 {
+			t.Fatalf("managed connect delegation = profile %q root %q plan %#v", profile.ID(), root, plan)
+		}
+		for _, slot := range plan.Slots {
+			if slot.Launcher != runner.ModeDocker || slot.Runtime != materialize.ProviderCodex {
+				t.Fatalf("managed connect changed owner authority: %#v", slot)
+			}
+		}
+		return nil
+	}
+	if err := Execute(context.Background(), []string{
+		"managed", "connect", "--config", configPath, "--runtime-policy", runtimePolicyPath,
+		"--cluster-profile", clusterProfilePath, "--state-root", stateRoot,
+	}, deps); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("managed connect dependency was not called")
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("managed connect exposed private state: %q", stdout.String())
+	}
+}
+
+func TestManagedConnectRequiresExplicitInputsAndRejectsLauncherFlag(t *testing.T) {
+	for _, test := range []struct {
+		arguments []string
+		want      string
+	}{
+		{arguments: []string{"managed", "connect"}, want: "--config is required"},
+		{arguments: []string{"managed", "connect", "--config", "/owner/config"}, want: "--runtime-policy is required"},
+		{arguments: []string{"managed", "connect", "--config", "/owner/config", "--runtime-policy", "/owner/policy"}, want: "--cluster-profile is required"},
+		{arguments: []string{"managed", "connect", "--config", "/owner/config", "--runtime-policy", "/owner/policy", "--cluster-profile", "/owner/profile"}, want: "--state-root is required"},
+		{arguments: []string{"managed", "connect", "--launcher", "native"}, want: "flag provided but not defined: -launcher"},
+	} {
+		stdout := &bytes.Buffer{}
+		stderr := &bytes.Buffer{}
+		err := Execute(context.Background(), test.arguments, testDependencies(t.TempDir(), stdout, stderr))
+		if !errors.Is(err, ErrUsage) || !strings.Contains(err.Error(), test.want) {
+			t.Fatalf("Execute(%v) error = %v, want %q", test.arguments, err, test.want)
+		}
 	}
 }
 
@@ -139,7 +250,28 @@ func TestManagedRuntimeDelegatesToPrivateChildSurface(t *testing.T) {
 
 func TestManagedEnrollConsumesExplicitCredentialAndPersistsThroughDependency(t *testing.T) {
 	directory := t.TempDir()
+	configPath := filepath.Join(directory, "managed.json")
+	runtimePolicyPath := filepath.Join(directory, "runtime-policy.json")
 	clusterProfilePath := filepath.Join(directory, "cluster-profile.json")
+	writeOwnerJSON(t, configPath, managed.Config{
+		Version: managed.ConfigVersionV3,
+		Capacities: []managed.Capacity{{
+			ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative,
+			SlotProfileID: "codex-native", Slots: 1, Root: filepath.Join(directory, "capacity"),
+		}},
+	})
+	writeOwnerJSON(t, runtimePolicyPath, map[string]any{
+		"version": "v1",
+		"capacities": []any{map[string]any{
+			"id": "codex", "launcher": "native",
+			"image":        "europe-west3-docker.pkg.dev/yourown-chat/docker-public/client-local@sha256:" + strings.Repeat("a", 64),
+			"providerHome": filepath.Join(directory, "provider-homes", "codex"), "stopTimeoutSeconds": 30,
+			"native": map[string]any{
+				"runtimeExecutable": "/opt/yourown-chat/client-local", "providerExecutable": "/opt/codex/codex",
+				"fixedArgs": []string{"managed", "runtime", "serve"}, "readinessPortBase": 18080,
+			},
+		}},
+	})
 	writeOwnerJSON(t, clusterProfilePath, map[string]any{
 		"version":        "v1",
 		"id":             "cluster-01",
@@ -153,6 +285,8 @@ func TestManagedEnrollConsumesExplicitCredentialAndPersistsThroughDependency(t *
 	deps := testDependencies(directory, stdout, stderr)
 	var receivedProfile managed.ClusterProfile
 	var receivedRoot string
+	var receivedPlan managed.Plan
+	var receivedPolicy managedruntimepolicy.Policy
 	var receivedCredential *managed.EphemeralCredential
 	deps.LoadEnrollmentCredential = func(path string) (*managed.EphemeralCredential, error) {
 		if path != tokenPath {
@@ -161,9 +295,11 @@ func TestManagedEnrollConsumesExplicitCredentialAndPersistsThroughDependency(t *
 		credential, err := managed.NewEphemeralCredential([]byte("ZW5yb2xsbWVudF9jcmVkZW50aWFs"))
 		return &credential, err
 	}
-	deps.EnrollManaged = func(_ context.Context, profile managed.ClusterProfile, root string, credential *managed.EphemeralCredential) error {
+	deps.EnrollManaged = func(_ context.Context, profile managed.ClusterProfile, root string, plan managed.Plan, policy managedruntimepolicy.Policy, credential *managed.EphemeralCredential) error {
 		receivedProfile = profile
 		receivedRoot = root
+		receivedPlan = plan
+		receivedPolicy = policy
 		receivedCredential = credential
 		if bytes, ok := credential.Bytes(); !ok || string(bytes) != "ZW5yb2xsbWVudF9jcmVkZW50aWFs" {
 			t.Fatal("enrollment dependency received no credential")
@@ -172,13 +308,15 @@ func TestManagedEnrollConsumesExplicitCredentialAndPersistsThroughDependency(t *
 	}
 
 	err := Execute(context.Background(), []string{
-		"managed", "enroll", "--cluster-profile", clusterProfilePath,
+		"managed", "enroll", "--config", configPath, "--runtime-policy", runtimePolicyPath,
+		"--cluster-profile", clusterProfilePath,
 		"--state-root", stateRoot, "--enrollment-token-file", tokenPath,
 	}, deps)
 	if err != nil {
 		t.Fatalf("Execute() error = %v", err)
 	}
-	if receivedProfile.ID() != "cluster-01" || receivedRoot != stateRoot || receivedCredential == nil {
+	if receivedProfile.ID() != "cluster-01" || receivedRoot != stateRoot || len(receivedPlan.Slots) != 1 ||
+		len(receivedPolicy.Capacities) != 1 || receivedCredential == nil {
 		t.Fatalf("enrollment inputs were not forwarded")
 	}
 	if _, ok := receivedCredential.Bytes(); ok {
@@ -190,6 +328,41 @@ func TestManagedEnrollConsumesExplicitCredentialAndPersistsThroughDependency(t *
 	for _, private := range []string{directory, stateRoot, tokenPath, "private-broker.example.com", "ZW5yb2xsbWVudF9jcmVkZW50aWFs"} {
 		if strings.Contains(stdout.String(), private) {
 			t.Fatalf("stdout exposes private enrollment detail %q: %q", private, stdout.String())
+		}
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	deps.EnrollManaged = func(context.Context, managed.ClusterProfile, string, managed.Plan, managedruntimepolicy.Policy, *managed.EphemeralCredential) error {
+		return NewEnrollmentStoredCleanupWarning(errors.New("close failed"))
+	}
+	if err := Execute(context.Background(), []string{
+		"managed", "enroll", "--config", configPath, "--runtime-policy", runtimePolicyPath,
+		"--cluster-profile", clusterProfilePath, "--state-root", stateRoot, "--enrollment-token-file", tokenPath,
+	}, deps); err != nil {
+		t.Fatalf("stored enrollment cleanup warning became a retryable failure: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "managed enrollment stored") ||
+		!strings.Contains(stderr.String(), "local cleanup failed") || !strings.Contains(stderr.String(), "do not retry") {
+		t.Fatalf("stored cleanup outcome = stdout %q stderr %q", stdout.String(), stderr.String())
+	}
+}
+
+func TestManagedEnrollRequiresOwnerPlanInputsBeforeCredential(t *testing.T) {
+	for _, test := range []struct {
+		arguments []string
+		want      string
+	}{
+		{arguments: []string{"managed", "enroll"}, want: "--config is required"},
+		{arguments: []string{"managed", "enroll", "--config", "/owner/config"}, want: "--runtime-policy is required"},
+		{arguments: []string{"managed", "enroll", "--config", "/owner/config", "--runtime-policy", "/owner/policy"}, want: "--cluster-profile is required"},
+		{arguments: []string{"managed", "enroll", "--config", "/owner/config", "--runtime-policy", "/owner/policy", "--cluster-profile", "/owner/profile"}, want: "--state-root is required"},
+		{arguments: []string{"managed", "enroll", "--config", "/owner/config", "--runtime-policy", "/owner/policy", "--cluster-profile", "/owner/profile", "--state-root", "/owner/state"}, want: "--enrollment-token-file is required"},
+		{arguments: []string{"managed", "enroll", "--launcher", "native"}, want: "flag provided but not defined: -launcher"},
+	} {
+		err := Execute(context.Background(), test.arguments, testDependencies(t.TempDir(), &bytes.Buffer{}, &bytes.Buffer{}))
+		if !errors.Is(err, ErrUsage) || !strings.Contains(err.Error(), test.want) {
+			t.Fatalf("Execute(%v) error = %v, want %q", test.arguments, err, test.want)
 		}
 	}
 }
@@ -218,7 +391,8 @@ func TestHelpDescribesAuthorityModesAndExplicitEnrollment(t *testing.T) {
 	want := "Usage:\n" +
 		"  client-local byd <doctor|run> [flags]\n" +
 		"  client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>\n" +
-		"  client-local managed enroll --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>\n" +
+		"  client-local managed enroll --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>\n" +
+		"  client-local managed connect --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory>\n" +
 		"  client-local managed runtime serve --listen <loopback-ip:port> [--container]\n"
 	if stdout.String() != want {
 		t.Fatalf("stdout = %q, want %q", stdout.String(), want)
@@ -238,16 +412,21 @@ func testDependencies(workingDirectory string, stdout, stderr *bytes.Buffer) Dep
 			PollInterval: time.Millisecond,
 			StopTimeout:  time.Second,
 		},
-		Stdout:             stdout,
-		Stderr:             stderr,
-		LoadManagedConfig:  managed.LoadConfig,
-		LoadClusterProfile: managed.LoadClusterProfile,
-		BuildManagedPlan:   managed.BuildPlan,
+		Stdout:                   stdout,
+		Stderr:                   stderr,
+		LoadManagedConfig:        managed.LoadConfig,
+		LoadClusterProfile:       managed.LoadClusterProfile,
+		BuildManagedPlan:         managed.BuildPlan,
+		LoadManagedRuntimePolicy: managedruntimepolicy.Load,
+		BindManagedRuntimePolicy: managedruntimepolicy.Bind,
 		LoadEnrollmentCredential: func(string) (*managed.EphemeralCredential, error) {
 			return nil, errors.New("unexpected enrollment credential load")
 		},
-		EnrollManaged: func(context.Context, managed.ClusterProfile, string, *managed.EphemeralCredential) error {
+		EnrollManaged: func(context.Context, managed.ClusterProfile, string, managed.Plan, managedruntimepolicy.Policy, *managed.EphemeralCredential) error {
 			return errors.New("unexpected managed enrollment")
+		},
+		ConnectManaged: func(context.Context, managed.ClusterProfile, string, managed.Plan, managedruntimepolicy.Policy) error {
+			return errors.New("unexpected managed connection")
 		},
 	}
 }

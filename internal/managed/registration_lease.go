@@ -25,17 +25,89 @@ type RegistrationLease struct {
 	err          error
 }
 
-// OpenLeasedRegistrationStore acquires the process lease before the store can
-// clean stale temporary files and binds both objects to the same resolved root.
-func OpenLeasedRegistrationStore(rootPath string) (*RegistrationStore, *RegistrationLease, error) {
+// ValidateRegistrationRootIsolation rejects a durable registration root that
+// is equal to, contains, or is contained by any agent-readable runtime root.
+// Callers should validate both the owner-supplied path before creating it and
+// the lease-resolved path after acquisition so a symbolic-link parent cannot
+// alias a protected root.
+func ValidateRegistrationRootIsolation(rootPath string, runtimeRoots ...string) error {
+	if len(runtimeRoots) == 0 {
+		return fmt.Errorf("managed registration isolation requires at least one managed runtime root")
+	}
+	resolvedRoot, err := resolveIsolationPath(rootPath, "managed registration root")
+	if err != nil {
+		return err
+	}
+	for _, runtimeRoot := range runtimeRoots {
+		resolvedRuntimeRoot, err := resolveIsolationPath(runtimeRoot, "managed runtime isolation root")
+		if err != nil {
+			return err
+		}
+		if resolvedRoot == resolvedRuntimeRoot || pathContains(resolvedRoot, resolvedRuntimeRoot) || pathContains(resolvedRuntimeRoot, resolvedRoot) {
+			return fmt.Errorf("managed registration root must not overlap managed capacity, slot, workspace, or provider-home roots")
+		}
+	}
+	return nil
+}
+
+func resolveIsolationPath(value, label string) (string, error) {
+	if strings.TrimSpace(value) == "" || !filepath.IsAbs(value) || filepath.Clean(value) != value ||
+		strings.ContainsRune(value, '\x00') || filepath.Clean(value) == string(filepath.Separator) {
+		return "", fmt.Errorf("%s must be an absolute normalized non-root path", label)
+	}
+	cursor := value
+	suffix := make([]string, 0, 4)
+	for {
+		_, err := os.Lstat(cursor)
+		if err == nil {
+			resolved, err := filepath.EvalSymlinks(cursor)
+			if err != nil {
+				return "", fmt.Errorf("resolve %s: %w", label, err)
+			}
+			for index := len(suffix) - 1; index >= 0; index-- {
+				resolved = filepath.Join(resolved, suffix[index])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("inspect %s: %w", label, err)
+		}
+		parent := filepath.Dir(cursor)
+		if parent == cursor {
+			return "", fmt.Errorf("resolve %s through an existing parent", label)
+		}
+		suffix = append(suffix, filepath.Base(cursor))
+		cursor = parent
+	}
+}
+
+// ValidateIsolation applies the registration isolation boundary to the exact
+// resolved directory inode path held by this lease.
+func (lease *RegistrationLease) ValidateIsolation(runtimeRoots ...string) error {
+	if lease == nil || lease.file == nil || lease.root == "" {
+		return fmt.Errorf("managed registration lease is unavailable")
+	}
+	return ValidateRegistrationRootIsolation(lease.root, runtimeRoots...)
+}
+
+// OpenIsolatedLeasedRegistrationStore validates the owner-supplied and
+// lease-resolved paths before constructing RegistrationStore. This order is a
+// security boundary: store construction may remove stale atomic-write files,
+// so it must never run inside an agent-readable alias.
+func OpenIsolatedLeasedRegistrationStore(rootPath string, runtimeRoots ...string) (*RegistrationStore, *RegistrationLease, error) {
+	if err := ValidateRegistrationRootIsolation(rootPath, runtimeRoots...); err != nil {
+		return nil, nil, err
+	}
 	lease, err := AcquireRegistrationLease(rootPath)
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := lease.ValidateIsolation(runtimeRoots...); err != nil {
+		return nil, nil, errors.Join(err, lease.Release())
+	}
 	store, err := newRegistrationStore(lease.root, lease.rootIdentity)
 	if err != nil {
-		_ = lease.Release()
-		return nil, nil, err
+		return nil, nil, errors.Join(err, lease.Release())
 	}
 	return store, lease, nil
 }

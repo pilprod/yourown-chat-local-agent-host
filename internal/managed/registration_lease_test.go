@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -60,7 +61,7 @@ func TestLeasedStoreRejectsReplacementRootIdentity(t *testing.T) {
 	}
 	parent := t.TempDir()
 	root := filepath.Join(parent, "registration")
-	store, lease, err := OpenLeasedRegistrationStore(root)
+	store, lease, err := OpenIsolatedLeasedRegistrationStore(root, filepath.Join(parent, "runtime"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +88,7 @@ func TestLeasedStoreRejectsReplacementRootIdentity(t *testing.T) {
 	}
 }
 
-func TestOpenLeasedRegistrationStoreUsesSameResolvedRoot(t *testing.T) {
+func TestOpenIsolatedLeasedRegistrationStoreUsesSameResolvedRoot(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("registration advisory lock is not implemented on this platform")
 	}
@@ -100,7 +101,7 @@ func TestOpenLeasedRegistrationStoreUsesSameResolvedRoot(t *testing.T) {
 	if err := os.Symlink(realParent, linkedParent); err != nil {
 		t.Fatal(err)
 	}
-	store, lease, err := OpenLeasedRegistrationStore(filepath.Join(linkedParent, "registration"))
+	store, lease, err := OpenIsolatedLeasedRegistrationStore(filepath.Join(linkedParent, "registration"), filepath.Join(parent, "runtime"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,5 +115,100 @@ func TestOpenLeasedRegistrationStoreUsesSameResolvedRoot(t *testing.T) {
 	}
 	if _, err := AcquireRegistrationLease(want); !errors.Is(err, ErrRegistrationBusy) {
 		t.Fatalf("resolved root second lease error = %v", err)
+	}
+}
+
+func TestRegistrationRootIsolationRejectsRawAndResolvedOverlap(t *testing.T) {
+	parent := t.TempDir()
+	protected := filepath.Join(parent, "managed")
+	if err := ValidateRegistrationRootIsolation(filepath.Join(parent, "registration")); err == nil {
+		t.Fatal("registration isolation accepted an empty runtime boundary set")
+	}
+	for _, test := range []struct {
+		name string
+		root string
+	}{
+		{name: "equal", root: protected},
+		{name: "registration contains runtime", root: parent},
+		{name: "runtime contains registration", root: filepath.Join(protected, "registration")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := ValidateRegistrationRootIsolation(test.root, protected); err == nil {
+				t.Fatal("overlapping registration root was accepted")
+			}
+		})
+	}
+
+	realParent := filepath.Join(parent, "real")
+	if err := os.Mkdir(realParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkedParent := filepath.Join(parent, "linked")
+	if err := os.Symlink(realParent, linkedParent); err != nil {
+		t.Fatal(err)
+	}
+	aliasedRoot := filepath.Join(linkedParent, "registration")
+	lease, err := AcquireRegistrationLease(aliasedRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	if err := lease.ValidateIsolation(realParent); err == nil {
+		t.Fatal("resolved registration root alias was accepted inside a protected root")
+	}
+}
+
+func TestRegistrationLeaseReleaseReportsClosedAuthorityDescriptor(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("registration advisory lock is not implemented on this platform")
+	}
+	lease, err := AcquireRegistrationLease(filepath.Join(t.TempDir(), "registration"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.Release(); err == nil || !strings.Contains(err.Error(), "unlock managed registration root") {
+		t.Fatalf("Release() error = %v", err)
+	}
+}
+
+func TestOpenIsolatedLeasedStoreRejectsAliasesBeforeStoreCleanup(t *testing.T) {
+	parent := t.TempDir()
+	protected := filepath.Join(parent, "protected")
+	registration := filepath.Join(protected, "registration")
+	if err := os.MkdirAll(registration, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(registration, registrationTempPrefix+"sentinel"+registrationTempSuffix)
+	if err := os.WriteFile(sentinel, []byte("must remain"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linked := filepath.Join(parent, "linked-protected")
+	if err := os.Symlink(protected, linked); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := OpenIsolatedLeasedRegistrationStore(filepath.Join(linked, "registration"), protected); err == nil {
+		t.Fatal("registration alias inside protected root was accepted")
+	}
+	if raw, err := os.ReadFile(sentinel); err != nil || string(raw) != "must remain" {
+		t.Fatalf("rejected alias reached store cleanup: %q, %v", raw, err)
+	}
+
+	runtimeReal := filepath.Join(parent, "runtime-real")
+	if err := os.Mkdir(runtimeReal, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runtimeAlias := filepath.Join(parent, "runtime-alias")
+	if err := os.Symlink(runtimeReal, runtimeAlias); err != nil {
+		t.Fatal(err)
+	}
+	unsafeRoot := filepath.Join(runtimeReal, "registration")
+	if _, _, err := OpenIsolatedLeasedRegistrationStore(unsafeRoot, runtimeAlias); err == nil {
+		t.Fatal("runtime-root alias around registration root was accepted")
+	}
+	if _, err := os.Lstat(unsafeRoot); !os.IsNotExist(err) {
+		t.Fatalf("unsafe root was created before alias rejection: %v", err)
 	}
 }

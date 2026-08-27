@@ -12,6 +12,7 @@ import (
 
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/bydctl"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managed"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimepolicy"
 )
 
 // ErrUsage marks command-line usage failures.
@@ -26,8 +27,11 @@ type Dependencies struct {
 	LoadManagedConfig        func(string) (managed.Config, error)
 	LoadClusterProfile       func(string) (managed.ClusterProfile, error)
 	BuildManagedPlan         func(managed.Config) (managed.Plan, error)
+	LoadManagedRuntimePolicy func(string) (managedruntimepolicy.Policy, error)
+	BindManagedRuntimePolicy func(managedruntimepolicy.Policy, managed.Plan) (managedruntimepolicy.BoundPlan, error)
 	LoadEnrollmentCredential func(string) (*managed.EphemeralCredential, error)
-	EnrollManaged            func(context.Context, managed.ClusterProfile, string, *managed.EphemeralCredential) error
+	EnrollManaged            func(context.Context, managed.ClusterProfile, string, managed.Plan, managedruntimepolicy.Policy, *managed.EphemeralCredential) error
+	ConnectManaged           func(context.Context, managed.ClusterProfile, string, managed.Plan, managedruntimepolicy.Policy) error
 	RunManagedRuntime        func(context.Context, []string, io.Writer, io.Writer) error
 }
 
@@ -66,6 +70,8 @@ func executeManaged(ctx context.Context, arguments []string, deps Dependencies) 
 		return managedDoctor(ctx, arguments[1:], deps)
 	case "enroll":
 		return managedEnroll(ctx, arguments[1:], deps)
+	case "connect":
+		return managedConnect(ctx, arguments[1:], deps)
 	case "runtime":
 		if deps.RunManagedRuntime == nil {
 			return fmt.Errorf("client-local managed runtime dependency is incomplete")
@@ -80,12 +86,79 @@ func executeManaged(ctx context.Context, arguments []string, deps Dependencies) 
 	}
 }
 
+func managedConnect(ctx context.Context, arguments []string, deps Dependencies) error {
+	flags := flag.NewFlagSet("client-local managed connect", flag.ContinueOnError)
+	flags.SetOutput(deps.Stderr)
+	configPath := ""
+	runtimePolicyPath := ""
+	clusterProfilePath := ""
+	stateRoot := ""
+	flags.StringVar(&configPath, "config", "", "absolute owner-only managed capacity config")
+	flags.StringVar(&runtimePolicyPath, "runtime-policy", "", "absolute owner-only managed runtime policy")
+	flags.StringVar(&clusterProfilePath, "cluster-profile", "", "absolute owner-only managed cluster trust profile")
+	flags.StringVar(&stateRoot, "state-root", "", "absolute owner-private managed registration directory")
+	flags.Usage = func() { printManagedConnectUsage(flags) }
+	if err := flags.Parse(arguments); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return fmt.Errorf("%w: %v", ErrUsage, err)
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("%w: unexpected positional arguments", ErrUsage)
+	}
+	for _, required := range []struct{ name, value string }{
+		{name: "--config", value: configPath},
+		{name: "--runtime-policy", value: runtimePolicyPath},
+		{name: "--cluster-profile", value: clusterProfilePath},
+		{name: "--state-root", value: stateRoot},
+	} {
+		if required.value == "" {
+			return fmt.Errorf("%w: %s is required", ErrUsage, required.name)
+		}
+	}
+	if deps.LoadManagedConfig == nil || deps.LoadManagedRuntimePolicy == nil || deps.BindManagedRuntimePolicy == nil ||
+		deps.LoadClusterProfile == nil || deps.BuildManagedPlan == nil || deps.ConnectManaged == nil {
+		return fmt.Errorf("client-local managed connect dependencies are incomplete")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	profile, err := deps.LoadClusterProfile(clusterProfilePath)
+	if err != nil {
+		return fmt.Errorf("validate managed cluster profile: %w", err)
+	}
+	configured, err := deps.LoadManagedConfig(configPath)
+	if err != nil {
+		return fmt.Errorf("validate managed owner config: %w", err)
+	}
+	plan, err := deps.BuildManagedPlan(configured)
+	if err != nil {
+		return fmt.Errorf("build managed advertised-capacity plan: %w", err)
+	}
+	policy, err := deps.LoadManagedRuntimePolicy(runtimePolicyPath)
+	if err != nil {
+		return fmt.Errorf("validate managed runtime policy: %w", err)
+	}
+	if _, err := deps.BindManagedRuntimePolicy(policy, plan); err != nil {
+		return fmt.Errorf("bind managed runtime policy: %w", err)
+	}
+	if err := deps.ConnectManaged(ctx, profile, stateRoot, plan, policy); err != nil {
+		return fmt.Errorf("run managed client connection: %w", err)
+	}
+	return nil
+}
+
 func managedEnroll(ctx context.Context, arguments []string, deps Dependencies) error {
 	flags := flag.NewFlagSet("client-local managed enroll", flag.ContinueOnError)
 	flags.SetOutput(deps.Stderr)
+	configPath := ""
+	runtimePolicyPath := ""
 	clusterProfilePath := ""
 	stateRoot := ""
 	enrollmentCredentialPath := ""
+	flags.StringVar(&configPath, "config", "", "absolute owner-only managed capacity config")
+	flags.StringVar(&runtimePolicyPath, "runtime-policy", "", "absolute owner-only managed runtime policy")
 	flags.StringVar(&clusterProfilePath, "cluster-profile", "", "absolute owner-only managed cluster trust profile")
 	flags.StringVar(&stateRoot, "state-root", "", "absolute owner-private managed registration directory")
 	flags.StringVar(&enrollmentCredentialPath, "enrollment-token-file", "", "absolute owner-only single-use enrollment token file")
@@ -100,6 +173,8 @@ func managedEnroll(ctx context.Context, arguments []string, deps Dependencies) e
 		return fmt.Errorf("%w: unexpected positional arguments", ErrUsage)
 	}
 	for _, required := range []struct{ name, value string }{
+		{name: "--config", value: configPath},
+		{name: "--runtime-policy", value: runtimePolicyPath},
 		{name: "--cluster-profile", value: clusterProfilePath},
 		{name: "--state-root", value: stateRoot},
 		{name: "--enrollment-token-file", value: enrollmentCredentialPath},
@@ -108,7 +183,8 @@ func managedEnroll(ctx context.Context, arguments []string, deps Dependencies) e
 			return fmt.Errorf("%w: %s is required", ErrUsage, required.name)
 		}
 	}
-	if deps.LoadClusterProfile == nil || deps.LoadEnrollmentCredential == nil || deps.EnrollManaged == nil {
+	if deps.LoadManagedConfig == nil || deps.LoadManagedRuntimePolicy == nil || deps.BindManagedRuntimePolicy == nil ||
+		deps.LoadClusterProfile == nil || deps.BuildManagedPlan == nil || deps.LoadEnrollmentCredential == nil || deps.EnrollManaged == nil {
 		return fmt.Errorf("client-local managed enrollment dependencies are incomplete")
 	}
 	if err := ctx.Err(); err != nil {
@@ -118,16 +194,41 @@ func managedEnroll(ctx context.Context, arguments []string, deps Dependencies) e
 	if err != nil {
 		return fmt.Errorf("validate managed cluster profile: %w", err)
 	}
+	configured, err := deps.LoadManagedConfig(configPath)
+	if err != nil {
+		return fmt.Errorf("validate managed owner config: %w", err)
+	}
+	plan, err := deps.BuildManagedPlan(configured)
+	if err != nil {
+		return fmt.Errorf("build managed advertised-capacity plan: %w", err)
+	}
+	policy, err := deps.LoadManagedRuntimePolicy(runtimePolicyPath)
+	if err != nil {
+		return fmt.Errorf("validate managed runtime policy: %w", err)
+	}
+	if _, err := deps.BindManagedRuntimePolicy(policy, plan); err != nil {
+		return fmt.Errorf("bind managed runtime policy: %w", err)
+	}
 	credential, err := deps.LoadEnrollmentCredential(enrollmentCredentialPath)
 	if err != nil {
 		return fmt.Errorf("load managed enrollment credential: %w", err)
 	}
 	defer credential.Destroy()
-	if err := deps.EnrollManaged(ctx, profile, stateRoot, credential); err != nil {
-		return fmt.Errorf("enroll managed client: %w", err)
+	if err := deps.EnrollManaged(ctx, profile, stateRoot, plan, policy, credential); err != nil {
+		var cleanupWarning *EnrollmentStoredCleanupWarning
+		if !errors.As(err, &cleanupWarning) {
+			return fmt.Errorf("enroll managed client: %w", err)
+		}
+		printManagedEnrollmentStored(deps.Stdout, profile)
+		fmt.Fprintln(deps.Stderr, cleanupWarning)
+		return nil
 	}
-	fmt.Fprintf(deps.Stdout, "managed enrollment stored: cluster-profile-id=%s cluster-profile-revision=%s\n", profile.ID(), profile.Revision())
+	printManagedEnrollmentStored(deps.Stdout, profile)
 	return nil
+}
+
+func printManagedEnrollmentStored(output io.Writer, profile managed.ClusterProfile) {
+	fmt.Fprintf(output, "managed enrollment stored: cluster-profile-id=%s cluster-profile-revision=%s\n", profile.ID(), profile.Revision())
 }
 
 func managedDoctor(ctx context.Context, arguments []string, deps Dependencies) error {
@@ -180,14 +281,16 @@ func printUsage(output io.Writer) {
 	fmt.Fprintln(output, "Usage:")
 	fmt.Fprintln(output, "  client-local byd <doctor|run> [flags]")
 	fmt.Fprintln(output, "  client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>")
-	fmt.Fprintln(output, "  client-local managed enroll --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>")
+	fmt.Fprintln(output, "  client-local managed enroll --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>")
+	fmt.Fprintln(output, "  client-local managed connect --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory>")
 	fmt.Fprintln(output, "  client-local managed runtime serve --listen <loopback-ip:port> [--container]")
 }
 
 func printManagedUsage(output io.Writer) {
 	fmt.Fprintln(output, "Usage:")
 	fmt.Fprintln(output, "  client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>")
-	fmt.Fprintln(output, "  client-local managed enroll --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>")
+	fmt.Fprintln(output, "  client-local managed enroll --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>")
+	fmt.Fprintln(output, "  client-local managed connect --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory>")
 	fmt.Fprintln(output, "  client-local managed runtime serve --listen <loopback-ip:port> [--container]")
 }
 
@@ -197,6 +300,11 @@ func printManagedDoctorUsage(flags *flag.FlagSet) {
 }
 
 func printManagedEnrollUsage(flags *flag.FlagSet) {
-	fmt.Fprintln(flags.Output(), "Usage: client-local managed enroll --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>")
+	fmt.Fprintln(flags.Output(), "Usage: client-local managed enroll --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>")
+	flags.PrintDefaults()
+}
+
+func printManagedConnectUsage(flags *flag.FlagSet) {
+	fmt.Fprintln(flags.Output(), "Usage: client-local managed connect --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory>")
 	flags.PrintDefaults()
 }
