@@ -102,6 +102,73 @@ func TestBuildPlanKeepsExistingReplicaSlotsStableWhenCapacityGrows(t *testing.T)
 	}
 }
 
+func TestBuildPlanExpandsSingleRegistrationBoundaryAcrossLaunchers(t *testing.T) {
+	directory := t.TempDir()
+	profilePath := writeProfile(t, directory, testRunnerProfile(t, materialize.ProviderClaude, materialize.ProviderCodex))
+	root := filepath.Join(directory, "single-registration-plan")
+	config := Config{
+		Version: ConfigVersionV1,
+		Capacities: []Capacity{
+			{ID: "claude", Runtime: materialize.ProviderClaude, Launcher: runner.ModeDocker, Replicas: 128, RunnerProfile: profilePath, Root: root},
+			{ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, Replicas: 128, RunnerProfile: profilePath, Root: root},
+		},
+	}
+
+	plan, err := BuildPlan(config)
+	if err != nil {
+		t.Fatalf("BuildPlan(%d slots) error = %v", maxSingleRegistrationSlots, err)
+	}
+	if plan.Capacities != 2 || len(plan.Slots) != maxSingleRegistrationSlots {
+		t.Fatalf("plan capacities=%d slots=%d", plan.Capacities, len(plan.Slots))
+	}
+	checks := []struct {
+		index      int
+		id         string
+		runtime    materialize.Provider
+		launcher   runner.Mode
+		capacityID string
+	}{
+		{index: 0, id: "claude-0000", runtime: materialize.ProviderClaude, launcher: runner.ModeDocker, capacityID: "claude"},
+		{index: 127, id: "claude-0127", runtime: materialize.ProviderClaude, launcher: runner.ModeDocker, capacityID: "claude"},
+		{index: 128, id: "codex-0000", runtime: materialize.ProviderCodex, launcher: runner.ModeNative, capacityID: "codex"},
+		{index: 255, id: "codex-0127", runtime: materialize.ProviderCodex, launcher: runner.ModeNative, capacityID: "codex"},
+	}
+	for _, check := range checks {
+		slot := plan.Slots[check.index]
+		if slot.ID != check.id || slot.Runtime != check.runtime || slot.Launcher != check.launcher || slot.CapacityID != check.capacityID {
+			t.Fatalf("slot[%d] = %#v", check.index, slot)
+		}
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("planned root was touched: stat error = %v", err)
+	}
+}
+
+func TestBuildPlanRejectsRegistrationShardingBeforeReadingProfiles(t *testing.T) {
+	directory := t.TempDir()
+	missingProfile := filepath.Join(directory, "must-not-be-read.json")
+	root := filepath.Join(directory, "must-not-be-created")
+	config := Config{
+		Version: ConfigVersionV1,
+		Capacities: []Capacity{
+			{ID: "claude", Runtime: materialize.ProviderClaude, Launcher: runner.ModeDocker, Replicas: 128, RunnerProfile: missingProfile, Root: root},
+			{ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, Replicas: 129, RunnerProfile: missingProfile, Root: root},
+		},
+	}
+
+	_, err := BuildPlan(config)
+	want := "managed owner config plans 257 slots; the single-registration MVP supports at most 256, and larger plans require registration sharding"
+	if err == nil || err.Error() != want {
+		t.Fatalf("BuildPlan() error = %q, want %q", err, want)
+	}
+	if _, err := os.Stat(missingProfile); !os.IsNotExist(err) {
+		t.Fatalf("profile path was touched: stat error = %v", err)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("planned root was touched: stat error = %v", err)
+	}
+}
+
 func testRunnerProfile(t *testing.T, providers ...materialize.Provider) materialize.Profile {
 	t.Helper()
 	profile := materialize.Profile{

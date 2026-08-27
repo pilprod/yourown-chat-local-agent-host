@@ -97,6 +97,44 @@ func TestDecodeConfigRejectsNonCanonicalCapacityPolicy(t *testing.T) {
 	}
 }
 
+func TestDecodeConfigEnforcesSingleRegistrationSlotBoundary(t *testing.T) {
+	configured := testConfig(t)
+	configured.Capacities[0].Replicas = maxSingleRegistrationSlots / 2
+	second := configured.Capacities[0]
+	second.ID = "zulu"
+	second.Launcher = runner.ModeDocker
+	second.Replicas = maxSingleRegistrationSlots / 2
+	configured.Capacities = append(configured.Capacities, second)
+
+	decoded, err := DecodeConfig(marshalConfig(t, configured))
+	if err != nil {
+		t.Fatalf("DecodeConfig(%d slots) error = %v", maxSingleRegistrationSlots, err)
+	}
+	if got := decoded.Capacities[0].Replicas + decoded.Capacities[1].Replicas; got != maxSingleRegistrationSlots {
+		t.Fatalf("decoded total replicas = %d", got)
+	}
+	if decoded.Capacities[0].Launcher != runner.ModeNative || decoded.Capacities[1].Launcher != runner.ModeDocker {
+		t.Fatalf("decoded launchers = %q and %q", decoded.Capacities[0].Launcher, decoded.Capacities[1].Launcher)
+	}
+
+	configured.Capacities[1].Replicas++
+	_, err = DecodeConfig(marshalConfig(t, configured))
+	want := "managed owner config plans 257 slots; the single-registration MVP supports at most 256, and larger plans require registration sharding"
+	if err == nil || err.Error() != want {
+		t.Fatalf("DecodeConfig(257 slots) error = %q, want %q", err, want)
+	}
+}
+
+func TestDecodeConfigRejectsOversizedSingleCapacityAsRegistrationSharding(t *testing.T) {
+	configured := testConfig(t)
+	configured.Capacities[0].Replicas = maxSingleRegistrationSlots + 1
+	_, err := DecodeConfig(marshalConfig(t, configured))
+	want := "managed owner config plans 257 slots; the single-registration MVP supports at most 256, and larger plans require registration sharding"
+	if err == nil || err.Error() != want {
+		t.Fatalf("DecodeConfig() error = %q, want %q", err, want)
+	}
+}
+
 func TestLoadConfigRequiresOwnerOnlyRegularNonSymlinkFile(t *testing.T) {
 	directory := t.TempDir()
 	configured := testConfig(t)

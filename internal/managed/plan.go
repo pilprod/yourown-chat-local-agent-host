@@ -31,8 +31,10 @@ type Slot struct {
 	WorkspaceDirectory string
 }
 
-// BuildPlan validates each profile's declarative contents and expands replicas
-// without pinning, materializing, probing executables, or touching slot roots.
+// BuildPlan first enforces the single-registration slot bound, then validates
+// each profile's declarative contents and expands replicas without pinning,
+// materializing, probing executables, or touching slot roots. Plans requiring
+// registration sharding fail before any profile is read.
 func BuildPlan(config Config) (Plan, error) {
 	if err := validateConfig(config); err != nil {
 		return Plan{}, err

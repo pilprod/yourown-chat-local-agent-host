@@ -21,13 +21,16 @@ import (
 )
 
 const (
-	ConfigVersionV1  = "v1"
-	maxConfigBytes   = 1 << 20
-	maxJSONDepth     = 32
-	maxCapacities    = 128
-	maxReplicas      = 1000
-	maxPlannedSlots  = 4096
-	maxCapacityIDLen = 58
+	ConfigVersionV1 = "v1"
+	maxConfigBytes  = 1 << 20
+	maxJSONDepth    = 32
+	maxCapacities   = 128
+	maxReplicas     = 1000
+	// One external-provider ConnectHello declares at most 256 slots. The MVP
+	// persists one registration, so larger local plans require registration
+	// sharding rather than silently truncating the declaration.
+	maxSingleRegistrationSlots = 256
+	maxCapacityIDLen           = 58
 )
 
 var capacityIDPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,56}[a-z0-9])?$`)
@@ -141,8 +144,8 @@ func validateConfig(config Config) error {
 			return fmt.Errorf("managed owner capacity %q replicas must be between 1 and %d", capacity.ID, maxReplicas)
 		}
 		totalReplicas += capacity.Replicas
-		if totalReplicas > maxPlannedSlots {
-			return fmt.Errorf("managed owner config plans more than %d slots", maxPlannedSlots)
+		if totalReplicas > maxSingleRegistrationSlots {
+			return fmt.Errorf("managed owner config plans %d slots; the single-registration MVP supports at most %d, and larger plans require registration sharding", totalReplicas, maxSingleRegistrationSlots)
 		}
 		if err := validateAbsoluteNormalizedPath(capacity.RunnerProfile, "runnerProfile", capacity.ID, false); err != nil {
 			return err

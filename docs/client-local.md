@@ -70,6 +70,14 @@ and `docker`. A capacity creates a deterministic read-only plan whose replica
 IDs are `<id>-0000`, `<id>-0001`, and so on. Planned slot and workspace paths
 are isolated below `<root>/slots` and `<root>/workspaces`.
 
+The single-registration MVP accepts at most 256 planned slots across the sum of
+all capacity `replicas`, matching the maximum slot declaration in one Substrate
+`ConnectHello`. Capacities may still scale independently and mix `native` and
+`docker` launchers within that total. A plan above 256 fails before profile
+loading or materialization with an explicit registration-sharding error;
+supporting larger nodes requires multiple durable registrations and is a later
+slice. Slots are never silently truncated or split across implicit identities.
+
 Unknown and duplicate fields are rejected. In particular, the document cannot
 contain credentials, environment variables, raw MCP definitions, network
 endpoints, executable commands, arguments, enrollment tokens, or provider OAuth
