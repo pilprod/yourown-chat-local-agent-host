@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
@@ -21,6 +22,7 @@ import (
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 const (
@@ -37,14 +39,22 @@ const (
 var (
 	pinnedImagePattern = regexp.MustCompile(`^[^\s@]+@sha256:[0-9a-f]{64}$`)
 	objectNamePattern  = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$`)
+	// ErrRuntimeLifecycleUnknown tells Service that a failed Start still owns
+	// local lifecycle state and must remain terminable by the exact Actor.
+	ErrRuntimeLifecycleUnknown = errors.New("managed ExternalSlot runtime lifecycle is uncertain")
 )
 
 // RuntimeController owns the local native process or Docker container for one
 // advertised slot. Implementations must make Start and Stop join an in-flight
-// operation and return only after its outcome is definitive.
+// operation. A Start that cannot prove cleanup must wrap
+// ErrRuntimeLifecycleUnknown so Service retains exact termination authority.
+// RecoverStop is invoked when a newly constructed Service receives Terminate
+// before Run; it must recover and stop only the exact termination identity or
+// fail closed rather than treating missing in-memory state as proof of absence.
 type RuntimeController interface {
 	Start(context.Context, Activation) error
 	Stop(context.Context, Activation) error
+	RecoverStop(context.Context, Activation) error
 }
 
 // Activation is the strictly validated, credential-free declarative payload
@@ -64,11 +74,17 @@ type Activation struct {
 	CPUMillis         int64
 	MemoryBytes       int64
 	digest            string
+	terminationDigest string
 }
 
 // Digest returns the immutable activation identity without exposing its
 // instructions, model, skills, or public card.
 func (activation Activation) Digest() string { return activation.digest }
+
+// TerminationDigest identifies exactly the immutable fields carried by both
+// RunRequest and TerminateRequest. Resource limits remain part of Digest, but
+// TerminateRequest does not carry them and therefore cannot authenticate them.
+func (activation Activation) TerminationDigest() string { return activation.terminationDigest }
 
 // Format prevents declarative JSON and local scheduling details from entering
 // generic logs.
@@ -90,8 +106,9 @@ type Service struct {
 	runtime    materialize.Provider
 	controller RuntimeController
 
-	mu      sync.Mutex
-	current *Activation
+	mu         sync.Mutex
+	current    *Activation
+	knownEmpty bool
 }
 
 // NewService creates one slot-local AteomHerder endpoint.
@@ -123,11 +140,25 @@ func (service *Service) Run(ctx context.Context, request *ateletpb.RunRequest) (
 	defer service.mu.Unlock()
 	if service.current != nil {
 		if sameActivation(*service.current, activation) {
+			// Re-enter the controller on an exact retry. The controller joins or
+			// reuses a healthy activation, and can recover a runtime whose direct
+			// child exited after the original Run response.
+			if err := service.controller.Start(ctx, *service.current); err != nil {
+				if ctx.Err() != nil {
+					return nil, status.FromContextError(ctx.Err()).Err()
+				}
+				return nil, status.Error(codes.Unavailable, "managed ExternalSlot runtime retry failed")
+			}
 			return &ateletpb.RunResponse{}, nil
 		}
 		return nil, status.Error(codes.FailedPrecondition, "managed ExternalSlot is already assigned")
 	}
 	if err := service.controller.Start(ctx, activation); err != nil {
+		if errors.Is(err, ErrRuntimeLifecycleUnknown) {
+			owned := cloneActivation(activation)
+			service.current = &owned
+			service.knownEmpty = false
+		}
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}
@@ -135,6 +166,7 @@ func (service *Service) Run(ctx context.Context, request *ateletpb.RunRequest) (
 	}
 	owned := cloneActivation(activation)
 	service.current = &owned
+	service.knownEmpty = false
 	return &ateletpb.RunResponse{}, nil
 }
 
@@ -155,9 +187,19 @@ func (service *Service) Terminate(ctx context.Context, request *ateletpb.Termina
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	if service.current == nil {
+		if service.knownEmpty {
+			return &ateletpb.TerminateResponse{}, nil
+		}
+		if err := service.controller.RecoverStop(ctx, activation); err != nil {
+			if ctx.Err() != nil {
+				return nil, status.FromContextError(ctx.Err()).Err()
+			}
+			return nil, status.Error(codes.Unavailable, "managed ExternalSlot runtime recovery stop failed")
+		}
+		service.knownEmpty = true
 		return &ateletpb.TerminateResponse{}, nil
 	}
-	if !sameActor(*service.current, activation) {
+	if !sameTermination(*service.current, activation) {
 		return nil, status.Error(codes.FailedPrecondition, "managed ExternalSlot termination does not match the active assignment")
 	}
 	if err := service.controller.Stop(ctx, *service.current); err != nil {
@@ -167,6 +209,7 @@ func (service *Service) Terminate(ctx context.Context, request *ateletpb.Termina
 		return nil, status.Error(codes.Unavailable, "managed ExternalSlot runtime stop failed")
 	}
 	service.current = nil
+	service.knownEmpty = true
 	return &ateletpb.TerminateResponse{}, nil
 }
 
@@ -183,7 +226,7 @@ func (service *Service) UploadPausedCheckpoint(context.Context, *ateletpb.Upload
 }
 
 func activationFromRun(request *ateletpb.RunRequest, expected materialize.Provider) (Activation, error) {
-	if request == nil || request.GetSandboxAssets() != nil || request.GetEgressGateway() != nil {
+	if request == nil || hasUnknownProtoFields(request) || request.GetSandboxAssets() != nil || request.GetEgressGateway() != nil {
 		return Activation{}, fmt.Errorf("cold external Run without sandbox or egress gateway is required")
 	}
 	return activationFromSpec(
@@ -194,17 +237,13 @@ func activationFromRun(request *ateletpb.RunRequest, expected materialize.Provid
 }
 
 func activationFromTerminate(request *ateletpb.TerminateRequest, expected materialize.Provider) (Activation, error) {
-	if request == nil {
+	if request == nil || hasUnknownProtoFields(request) {
 		return Activation{}, fmt.Errorf("termination request is required")
 	}
-	activation := Activation{
-		TargetWorkerUID: request.GetTargetAteomUid(), Atespace: request.GetAtespace(), ActorName: request.GetActorName(), ActorUID: request.GetActorUid(),
-		TemplateNamespace: request.GetActorTemplateNamespace(), TemplateName: request.GetActorTemplateName(), Runtime: expected,
-	}
-	if err := validateActivationIdentity(activation); err != nil {
-		return Activation{}, err
-	}
-	return activation, nil
+	return activationFromSpec(
+		request.GetTargetAteomUid(), request.GetAtespace(), request.GetActorName(), request.GetActorUid(),
+		request.GetActorTemplateNamespace(), request.GetActorTemplateName(), request.GetSpec(), 0, 0, expected,
+	)
 }
 
 func activationFromSpec(targetUID, atespace, actorName, actorUID, templateNamespace, templateName string, spec *ateletpb.WorkloadSpec, cpuMillis, memoryBytes int64, expected materialize.Provider) (Activation, error) {
@@ -218,11 +257,11 @@ func activationFromSpec(targetUID, atespace, actorName, actorUID, templateNamesp
 	if cpuMillis < 0 || memoryBytes < 0 {
 		return Activation{}, fmt.Errorf("resource limits must not be negative")
 	}
-	if spec == nil || len(spec.GetContainers()) != 1 || len(spec.GetVolumes()) != 0 {
+	if spec == nil || hasUnknownProtoFields(spec) || len(spec.GetContainers()) != 1 || len(spec.GetVolumes()) != 0 {
 		return Activation{}, fmt.Errorf("exactly one volume-free coding container is required")
 	}
 	container := spec.GetContainers()[0]
-	if container == nil || container.GetName() != codingContainerName {
+	if container == nil || hasUnknownProtoFields(container) || container.GetName() != codingContainerName {
 		return Activation{}, fmt.Errorf("coding container identity is invalid")
 	}
 	if len(container.GetImage()) > maximumContainerImageLen || !pinnedImagePattern.MatchString(container.GetImage()) {
@@ -231,11 +270,16 @@ func activationFromSpec(targetUID, atespace, actorName, actorUID, templateNamesp
 	if len(container.GetCommand()) != 0 || len(container.GetArgs()) != 0 || len(container.GetVolumeMounts()) != 0 || container.GetSecurityContext() != nil {
 		return Activation{}, fmt.Errorf("container command, arguments, mounts, and security context must be empty")
 	}
-	if ready := container.GetReadyz(); ready == nil || ready.GetHttpGet() == nil || ready.GetHttpGet().GetPath() != "/readyz" || ready.GetHttpGet().GetPort() != 8081 || ready.GetTimeoutSeconds() != readinessTimeoutSeconds {
+	if ready := container.GetReadyz(); ready == nil || hasUnknownProtoFields(ready) || ready.GetHttpGet() == nil || hasUnknownProtoFields(ready.GetHttpGet()) || ready.GetHttpGet().GetPath() != "/readyz" || ready.GetHttpGet().GetPort() != 8081 || ready.GetTimeoutSeconds() != readinessTimeoutSeconds {
 		return Activation{}, fmt.Errorf("coding container readiness contract is invalid")
 	}
 	if container.GetResources() != nil {
 		return Activation{}, fmt.Errorf("container-local resource limits are not part of the coding runtime contract")
+	}
+	for _, entry := range container.GetEnv() {
+		if entry == nil || hasUnknownProtoFields(entry) {
+			return Activation{}, fmt.Errorf("coding container environment is invalid")
+		}
 	}
 	environment, err := exactEnvironment(container.GetEnv())
 	if err != nil {
@@ -263,7 +307,20 @@ func activationFromSpec(targetUID, atespace, actorName, actorUID, templateNamesp
 		return Activation{}, err
 	}
 	activation.digest = digest
+	terminationDigest, err := activationTerminationDigest(activation)
+	if err != nil {
+		return Activation{}, err
+	}
+	activation.terminationDigest = terminationDigest
 	return activation, nil
+}
+
+type reflectedProtoMessage interface {
+	ProtoReflect() protoreflect.Message
+}
+
+func hasUnknownProtoFields(message reflectedProtoMessage) bool {
+	return len(message.ProtoReflect().GetUnknown()) != 0
 }
 
 func validateActivationIdentity(activation Activation) error {
@@ -374,12 +431,40 @@ func activationDigest(activation Activation) (string, error) {
 	return "sha256:" + hex.EncodeToString(digest[:]), nil
 }
 
+func activationTerminationDigest(activation Activation) (string, error) {
+	raw, err := json.Marshal(struct {
+		TargetWorkerUID   string               `json:"targetWorkerUid"`
+		Atespace          string               `json:"atespace"`
+		ActorName         string               `json:"actorName"`
+		ActorUID          string               `json:"actorUid"`
+		TemplateNamespace string               `json:"templateNamespace"`
+		TemplateName      string               `json:"templateName"`
+		Runtime           materialize.Provider `json:"runtime"`
+		Image             string               `json:"image"`
+		ConfigJSON        json.RawMessage      `json:"config"`
+		AgentCardJSON     json.RawMessage      `json:"agentCard"`
+	}{
+		TargetWorkerUID: activation.TargetWorkerUID, Atespace: activation.Atespace, ActorName: activation.ActorName, ActorUID: activation.ActorUID,
+		TemplateNamespace: activation.TemplateNamespace, TemplateName: activation.TemplateName, Runtime: activation.Runtime,
+		Image: activation.Image, ConfigJSON: activation.ConfigJSON, AgentCardJSON: activation.AgentCardJSON,
+	})
+	if err != nil {
+		return "", fmt.Errorf("encode managed ExternalSlot termination identity: %w", err)
+	}
+	digest := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(digest[:]), nil
+}
+
 func sameActor(left, right Activation) bool {
 	return left.TargetWorkerUID == right.TargetWorkerUID && left.Atespace == right.Atespace && left.ActorName == right.ActorName && left.ActorUID == right.ActorUID && left.TemplateNamespace == right.TemplateNamespace && left.TemplateName == right.TemplateName
 }
 
 func sameActivation(left, right Activation) bool {
 	return sameActor(left, right) && left.digest == right.digest
+}
+
+func sameTermination(left, right Activation) bool {
+	return sameActor(left, right) && left.terminationDigest == right.terminationDigest
 }
 
 func cloneActivation(activation Activation) Activation {

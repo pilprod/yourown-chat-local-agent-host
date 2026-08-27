@@ -210,6 +210,125 @@ unsupported. `ACTOR_INGRESS` is still rejected until the corresponding
 provider-aware route from kagent is complete, so this slice deliberately does
 not expose a managed long-running CLI command yet.
 
+The internal managed runtime controller now provides the launcher boundary
+behind that Herder. It is bound to one advertised slot and one provider-session
+generation. Exact concurrent starts/stops join the in-flight operation, while a
+different Actor or activation cannot affect the active runtime. An exact Run
+retry rechecks native liveness or the exact Docker state, nonce, and readiness;
+an exited container is never reported as running. A start is not
+accepted until the fixed loopback `/readyz` endpoint succeeds within 30
+seconds and echoes the random per-launch nonce in
+`X-YourOwn-Chat-Readiness-Token`; an unrelated or stale loopback service cannot
+commit readiness. The generation value is the Broker Ready
+`session_generation`, never a local process counter. The session adapter must
+construct the controller only after Broker Ready supplies that generation and
+call `Drain` before discarding it or advancing generations. An owner-only
+advisory lock serializes the slot across client-local processes for the entire
+controller lifetime; ordinary Stop does not release it, while Drain permanently
+fences new starts and releases it. Docker also removes exactly labelled older
+generations before a new launch; native session-loss teardown still requires
+the live controller and is an integration precondition for the eventual
+managed command.
+
+Terminate validates the complete immutable WorkloadSpec projection as
+strictly as Run. A fresh Herder process never treats `current == nil` as proof
+that the runtime is absent: the controller must recovery-stop the exact
+termination identity first. The Docker lease records a separate termination
+digest for the fields available in both Run and Terminate and makes that path
+idempotent. Native recovery-stop intentionally returns lifecycle-unknown until
+a durable process identity/supervisor exists.
+
+For `native`, the local owner maps one digest-pinned workload image identity to
+one absolute executable, fixed argv, workspace, private provider homes, and a
+fixed loopback readiness URL. The executable is invoked directly, without a
+shell, and termination targets its complete process group. Native CPU or memory
+limits are rejected because this launcher does not yet enforce them. The slot,
+workspace, and provider-home directories must be owned by the current user,
+must not be group/world writable, and must have a safe parent chain. The
+`codex` or `claude` private home must already contain a valid owner-created
+provider login; the controller neither performs OAuth nor copies credentials.
+Only the selected provider home is exposed to the child. A host-process crash
+can still leave a native child group without a durable, safely verifiable
+owner lease; managed native launch is therefore not restart-safe until that
+lease/supervisor contract is implemented. The loopback nonce prevents a new
+controller from falsely accepting the orphan as its own, but does not terminate
+it.
+
+For `docker`, the activation image must exactly equal the owner's single
+digest-pinned image mapping, and that exact digest must already exist in the selected Docker daemon.
+The controller uses `docker container create` directly with a deterministic
+slot/generation name, ownership, activation, and readiness labels, the explicit
+`bridge` network, a random host-loopback-published readiness port, and exact
+CPU/memory flags. Only an effective local Unix-socket Docker daemon is accepted; ambient
+remote hosts and contexts fail before lifecycle mutation. Containers are
+non-root, read-only, capability-free, no-new-privileges, PID-bounded, and get
+only bounded tmpfs scratch paths.
+Workload volumes, host mounts, host networking, mutable tags, and cluster
+commands remain unsupported. The two declarative JSON values travel through a
+temporary owner-only env file, not Docker CLI argv, and that file is removed
+after create. Stop verifies labels and image before it stops or removes a
+container. Before create, the controller durably records an owner-only,
+canonical launch lease containing the exact slot, Broker generation,
+activation, local policy digest, and unpredictable readiness nonce. A fresh
+controller never adopts an existing same-generation container from
+self-declared labels alone; recovery additionally requires that durable lease,
+the exact container identity, and the nonce held by the runtime. Generation
+replacement drains an exactly labelled stale container and its lease before
+creating the new one.
+
+The cached owner-mapped image is also rejected if its Dockerfile declares any
+`VOLUME`, because that would create writable anonymous storage outside the
+bounded tmpfs policy. Building and certifying the release image's default
+ENTRYPOINT/CMD remains an image-pipeline integration responsibility; the
+cluster cannot override either through WorkloadSpec.
+
+If the Docker CLI loses the result of an already-issued `create`, the
+controller retains the exact activation and Herder termination authority. It
+may reconcile and remove a container if it appears, but a missing name is never
+treated as proof that the daemon cannot materialize it later. Repeated Run and
+Terminate calls consequently remain fail-closed with lifecycle-unknown until
+the side effect becomes observable; an explicit daemon-reset/operator recovery
+contract is still required for the permanently-absent case. An owner-only slot
+lock and a scan of every older-generation lease prevent a new Broker generation
+from bypassing such an uncertain create; an older `creating` lease with no
+observable container blocks launch until exact reconciliation or explicit
+operator recovery.
+
+Because host mounts and named volumes are intentionally not part of this slice,
+the managed Docker launcher does not yet receive persistent `CODEX_HOME`,
+`CLAUDE_CONFIG_DIR`, workspace, or runtime-state storage. The public image also
+contains no provider credential. Subscription-authenticated Codex/Claude work
+in Docker is therefore a release-blocking integration gap until an
+owner-controlled, image-allowlisted mount policy is added; such mounts must
+never be accepted from `WorkloadSpec`.
+
+The Docker env file in this slice carries the two validated kagent JSON values
+and the readiness nonce. Although it never enters Docker CLI argv or the CLI
+process environment and container logging is disabled, Docker persists that
+payload in container `Config.Env`; this is not a release-safe instruction
+transport. The runtime-side activation fence additionally needs the exact
+activation identity. The integration slice must replace those payload env
+values with owner-only per-activation files on fixed read-only mounts (and make
+the runtime consume file-or-env during migration) before connecting managed
+Docker; it must not expose an operator-selected mount through `WorkloadSpec`.
+Likewise, the published 8081 listener is not considered connected or
+release-safe until the runtime preamble is mandatory for both readiness and
+A2A dials and unauthenticated connections are proven unable to reach HTTP or
+gRPC handlers; the response-only readiness echo in this slice is not request
+authentication for Docker's bridge network.
+
+Skills, MCP grants, plugins, and shared-agent declarations still fail closed in
+the local controller. They will be accepted only after their immutable artifact
+and authenticated relay materializers are connected; no placeholder files or
+fake capabilities are produced.
+
+The controller also does not implement `ACTOR_INGRESS` or an
+`ActorRuntimeDialer`. The next integration must publish the activation's exact
+loopback A2A endpoint (native configured host/port or Docker's resolved host
+mapping for container port 8081) as an activation-scoped lease. A dial already
+in progress must remain fenced to slot, Broker generation, activation digest,
+and launch nonce and must fail rather than reconnect to a replacement runtime.
+
 ## What doctor proves
 
 `managed doctor` proves only that:

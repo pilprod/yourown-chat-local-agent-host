@@ -21,11 +21,13 @@ const (
 )
 
 type recordingController struct {
-	mu         sync.Mutex
-	starts     []Activation
-	stops      []Activation
-	startError error
-	stopError  error
+	mu           sync.Mutex
+	starts       []Activation
+	stops        []Activation
+	recoveries   []Activation
+	startError   error
+	stopError    error
+	recoverError error
 }
 
 func (controller *recordingController) Start(_ context.Context, activation Activation) error {
@@ -42,6 +44,13 @@ func (controller *recordingController) Stop(_ context.Context, activation Activa
 	return controller.stopError
 }
 
+func (controller *recordingController) RecoverStop(_ context.Context, activation Activation) error {
+	controller.mu.Lock()
+	defer controller.mu.Unlock()
+	controller.recoveries = append(controller.recoveries, cloneActivation(activation))
+	return controller.recoverError
+}
+
 func TestServiceRunRetryAndTerminateAreIdempotent(t *testing.T) {
 	controller := &recordingController{}
 	service, err := NewService(materialize.ProviderCodex, controller)
@@ -55,8 +64,8 @@ func TestServiceRunRetryAndTerminateAreIdempotent(t *testing.T) {
 			t.Fatalf("Run() error = %v", err)
 		}
 	}
-	if len(controller.starts) != 1 {
-		t.Fatalf("Start calls = %d, want 1", len(controller.starts))
+	if len(controller.starts) != 2 {
+		t.Fatalf("Start calls = %d, want 2 idempotent controller entries", len(controller.starts))
 	}
 	activation := controller.starts[0]
 	if activation.Runtime != materialize.ProviderCodex || activation.Digest() == "" || string(activation.ConfigJSON) != string(validConfig(materialize.ProviderCodex)) {
@@ -113,6 +122,11 @@ func TestServiceRejectsIgnoredContainerFieldsBeforeIdempotency(t *testing.T) {
 		mutate func(*ateletpb.Container)
 	}{
 		{name: "container name", mutate: func(container *ateletpb.Container) { container.Name = "other" }},
+		{name: "arguments", mutate: func(container *ateletpb.Container) { container.Args = []string{"--override"} }},
+		{name: "volume mount", mutate: func(container *ateletpb.Container) {
+			container.VolumeMounts = []*ateletpb.VolumeMount{{Name: "workspace", MountPath: "/workspace"}}
+		}},
+		{name: "security context", mutate: func(container *ateletpb.Container) { container.SecurityContext = &ateletpb.SecurityContext{} }},
 		{name: "readiness timeout", mutate: func(container *ateletpb.Container) { container.Readyz.TimeoutSeconds = readinessTimeoutSeconds - 1 }},
 		{name: "container resources", mutate: func(container *ateletpb.Container) { container.Resources = &ateletpb.ResourceLimits{CpuMillis: 1} }},
 	}
@@ -129,6 +143,74 @@ func TestServiceRejectsIgnoredContainerFieldsBeforeIdempotency(t *testing.T) {
 				t.Fatalf("Start calls = %d, want 0", len(controller.starts))
 			}
 		})
+	}
+
+	service, _ := NewService(materialize.ProviderCodex, &recordingController{})
+	request := validRunRequest(materialize.ProviderCodex)
+	request.Spec.Volumes = []*ateletpb.Volume{{Name: "workspace"}}
+	if _, err := service.Run(context.Background(), request); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("Run() with WorkloadSpec volume code = %s, want InvalidArgument", status.Code(err))
+	}
+}
+
+func TestServiceRejectsUnknownProtoFieldsFailClosed(t *testing.T) {
+	unknown := []byte{0xf8, 0x07, 0x01}
+	mutations := []struct {
+		name   string
+		mutate func(*ateletpb.RunRequest)
+	}{
+		{name: "Run", mutate: func(request *ateletpb.RunRequest) { request.ProtoReflect().SetUnknown(unknown) }},
+		{name: "WorkloadSpec", mutate: func(request *ateletpb.RunRequest) { request.Spec.ProtoReflect().SetUnknown(unknown) }},
+		{name: "Container", mutate: func(request *ateletpb.RunRequest) { request.Spec.Containers[0].ProtoReflect().SetUnknown(unknown) }},
+		{name: "EnvEntry", mutate: func(request *ateletpb.RunRequest) {
+			request.Spec.Containers[0].Env[0].ProtoReflect().SetUnknown(unknown)
+		}},
+		{name: "Readyz", mutate: func(request *ateletpb.RunRequest) {
+			request.Spec.Containers[0].Readyz.ProtoReflect().SetUnknown(unknown)
+		}},
+		{name: "HTTPGet", mutate: func(request *ateletpb.RunRequest) {
+			request.Spec.Containers[0].Readyz.HttpGet.ProtoReflect().SetUnknown(unknown)
+		}},
+	}
+	for _, test := range mutations {
+		t.Run(test.name, func(t *testing.T) {
+			controller := &recordingController{}
+			service, _ := NewService(materialize.ProviderCodex, controller)
+			request := validRunRequest(materialize.ProviderCodex)
+			test.mutate(request)
+			if _, err := service.Run(context.Background(), request); status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("unknown %s field code = %s, want InvalidArgument", test.name, status.Code(err))
+			}
+			if len(controller.starts) != 0 {
+				t.Fatal("unknown proto field reached runtime controller")
+			}
+		})
+	}
+
+	controller := &recordingController{}
+	service, _ := NewService(materialize.ProviderCodex, controller)
+	request := validRunRequest(materialize.ProviderCodex)
+	if _, err := service.Run(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	terminate := terminateFor(request)
+	terminate.ProtoReflect().SetUnknown(unknown)
+	if _, err := service.Terminate(context.Background(), terminate); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("unknown Terminate field code = %s, want InvalidArgument", status.Code(err))
+	}
+	if len(controller.stops) != 0 {
+		t.Fatal("unknown Terminate field reached runtime controller")
+	}
+
+	freshController := &recordingController{}
+	freshService, _ := NewService(materialize.ProviderCodex, freshController)
+	freshTerminate := terminateFor(validRunRequest(materialize.ProviderCodex))
+	freshTerminate.Spec.ProtoReflect().SetUnknown(unknown)
+	if _, err := freshService.Terminate(context.Background(), freshTerminate); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("unknown Terminate WorkloadSpec code = %s, want InvalidArgument", status.Code(err))
+	}
+	if len(freshController.recoveries) != 0 {
+		t.Fatal("unknown Terminate WorkloadSpec reached recovery controller")
 	}
 }
 
@@ -152,6 +234,61 @@ func TestServiceFencesDifferentActorAndSanitizesControllerError(t *testing.T) {
 	}
 }
 
+func TestServiceUnknownFailedStartRemainsExactlyTerminable(t *testing.T) {
+	controller := &recordingController{startError: errors.Join(errors.New("local failure"), ErrRuntimeLifecycleUnknown)}
+	service, _ := NewService(materialize.ProviderCodex, controller)
+	request := validRunRequest(materialize.ProviderCodex)
+	if _, err := service.Run(context.Background(), request); status.Code(err) != codes.Unavailable {
+		t.Fatalf("unknown Start code = %s, want Unavailable", status.Code(err))
+	}
+	other := validRunRequest(materialize.ProviderCodex)
+	other.ActorUid = "33333333-3333-4333-8333-333333333333"
+	if _, err := service.Run(context.Background(), other); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("other Actor after unknown Start code = %s, want FailedPrecondition", status.Code(err))
+	}
+	if _, err := service.Terminate(context.Background(), terminateFor(request)); err != nil {
+		t.Fatalf("Terminate() unknown Start = %v", err)
+	}
+	if len(controller.stops) != 1 {
+		t.Fatalf("Stop calls = %d, want 1", len(controller.stops))
+	}
+}
+
+func TestServiceFreshTerminateRecoversExactlyOnce(t *testing.T) {
+	controller := &recordingController{}
+	service, err := NewService(materialize.ProviderCodex, controller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := terminateFor(validRunRequest(materialize.ProviderCodex))
+	for range 2 {
+		if _, err := service.Terminate(context.Background(), request); err != nil {
+			t.Fatalf("Terminate() = %v", err)
+		}
+	}
+	if len(controller.recoveries) != 1 {
+		t.Fatalf("RecoverStop calls = %d, want 1", len(controller.recoveries))
+	}
+	if controller.recoveries[0].TerminationDigest() == "" || controller.recoveries[0].Digest() == "" {
+		t.Fatal("recovery activation lacks exact digests")
+	}
+}
+
+func TestServiceFreshTerminateFailsClosedWhenRecoveryIsUnknown(t *testing.T) {
+	controller := &recordingController{recoverError: ErrRuntimeLifecycleUnknown}
+	service, _ := NewService(materialize.ProviderCodex, controller)
+	request := terminateFor(validRunRequest(materialize.ProviderCodex))
+	if _, err := service.Terminate(context.Background(), request); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Terminate() recovery code = %s, want Unavailable", status.Code(err))
+	}
+	if _, err := service.Terminate(context.Background(), request); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Terminate() recovery retry code = %s, want Unavailable", status.Code(err))
+	}
+	if len(controller.recoveries) != 2 {
+		t.Fatalf("RecoverStop retry calls = %d, want 2", len(controller.recoveries))
+	}
+}
+
 func TestServiceRejectsWrongTerminationIdentity(t *testing.T) {
 	controller := &recordingController{}
 	service, _ := NewService(materialize.ProviderCodex, controller)
@@ -166,6 +303,23 @@ func TestServiceRejectsWrongTerminationIdentity(t *testing.T) {
 	}
 	if len(controller.stops) != 0 {
 		t.Fatalf("Stop calls = %d, want 0", len(controller.stops))
+	}
+}
+
+func TestServiceRejectsChangedTerminationSpec(t *testing.T) {
+	controller := &recordingController{}
+	service, _ := NewService(materialize.ProviderCodex, controller)
+	run := validRunRequest(materialize.ProviderCodex)
+	if _, err := service.Run(context.Background(), run); err != nil {
+		t.Fatal(err)
+	}
+	terminate := terminateFor(run)
+	terminate.Spec.Containers[0].Image = "registry.example/other@sha256:" + strings.Repeat("c", 64)
+	if _, err := service.Terminate(context.Background(), terminate); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("changed termination spec code = %s, want FailedPrecondition", status.Code(err))
+	}
+	if len(controller.stops) != 0 {
+		t.Fatal("changed termination spec reached Stop")
 	}
 }
 
