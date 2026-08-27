@@ -51,17 +51,20 @@ func productionDependencies() clientlocal.Dependencies {
 		BuildManagedPlan:         managed.BuildPlan,
 		LoadEnrollmentCredential: managed.LoadEnrollmentCredential,
 		RunManagedRuntime:        managedruntimeapp.Execute,
-		EnrollManaged: func(ctx context.Context, profile managed.ClusterProfile, stateRoot string, credential *managed.EphemeralCredential) error {
+		EnrollManaged: func(ctx context.Context, profile managed.ClusterProfile, stateRoot string, credential *managed.EphemeralCredential) (resultErr error) {
+			registrations, lease, err := managed.OpenLeasedRegistrationStore(stateRoot)
+			if err != nil {
+				return err
+			}
+			defer func() {
+				resultErr = errors.Join(resultErr, lease.Release())
+			}()
 			client, err := substrateclient.NewClient(profile)
 			if err != nil {
 				return err
 			}
 			defer client.Close()
 			broker, err := substrateclient.NewAuthBroker(client.RPC())
-			if err != nil {
-				return err
-			}
-			registrations, err := managed.NewRegistrationStore(stateRoot)
 			if err != nil {
 				return err
 			}
