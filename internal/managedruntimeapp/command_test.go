@@ -1,6 +1,7 @@
 package managedruntimeapp
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -67,5 +68,70 @@ func TestManagedStateFileIsNamespacedByExactActivation(t *testing.T) {
 	}
 	if _, err := managedStateFile(cache, strings.Repeat("a", 64)); err == nil {
 		t.Fatal("managedStateFile() accepted an unfenced activation")
+	}
+}
+
+func TestLoadLaunchInputSeparatesNativeEnvironmentAndContainerFiles(t *testing.T) {
+	t.Setenv(configEnvironment, `{"version":"native"}`)
+	t.Setenv(agentCardEnvironment, `{"name":"native"}`)
+	t.Setenv(activationEnvironment, "sha256:"+strings.Repeat("a", 64))
+	t.Setenv(readinessTokenEnvironment, strings.Repeat("b", 64))
+	config, card, activation, token, err := loadLaunchInput(false, t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(config) != `{"version":"native"}` || string(card) != `{"name":"native"}` || activation != "sha256:"+strings.Repeat("a", 64) || token != strings.Repeat("b", 64) {
+		t.Fatalf("native launch input = %q, %q, %q, %q", config, card, activation, token)
+	}
+	if _, _, _, _, err := loadLaunchInput(true, t.TempDir(), t.TempDir()); err == nil {
+		t.Fatal("container launch accepted declarative environment input")
+	}
+}
+
+func TestLoadContainerLaunchInputUsesOnlyOwnerFiles(t *testing.T) {
+	for _, name := range []string{configEnvironment, agentCardEnvironment, activationEnvironment, readinessTokenEnvironment} {
+		unsetEnvironmentForTest(t, name)
+	}
+	directory := t.TempDir()
+	secretDirectory := t.TempDir()
+	writeContainerInput(t, directory, "config.json", `{"version":"container"}`)
+	writeContainerInput(t, directory, "agent-card.json", `{"name":"container"}`)
+	writeContainerInput(t, directory, "activation", "sha256:"+strings.Repeat("c", 64))
+	writeContainerInput(t, secretDirectory, "transport-token", strings.Repeat("d", 64))
+	config, card, activation, token, err := loadLaunchInput(true, directory, secretDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(config) != `{"version":"container"}` || string(card) != `{"name":"container"}` || activation != "sha256:"+strings.Repeat("c", 64) || token != strings.Repeat("d", 64) {
+		t.Fatalf("container launch input = %q, %q, %q, %q", config, card, activation, token)
+	}
+	if _, err := os.Lstat(filepath.Join(secretDirectory, "transport-token")); !os.IsNotExist(err) {
+		t.Fatalf("consumed transport token still exists: %v", err)
+	}
+}
+
+func unsetEnvironmentForTest(t *testing.T, name string) {
+	t.Helper()
+	value, present := os.LookupEnv(name)
+	if err := os.Unsetenv(name); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if present {
+			_ = os.Setenv(name, value)
+		} else {
+			_ = os.Unsetenv(name)
+		}
+	})
+}
+
+func writeContainerInput(t *testing.T, directory, name, content string) {
+	t.Helper()
+	path := filepath.Join(directory, name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
 	}
 }

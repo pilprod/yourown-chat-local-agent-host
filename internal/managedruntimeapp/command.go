@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/bridge"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimeinput"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedtransport"
 )
 
@@ -25,6 +26,8 @@ var ErrUsage = errors.New("managed runtime command usage error")
 const (
 	readinessTokenEnvironment = "YOUROWN_CHAT_READINESS_TOKEN"
 	activationEnvironment     = "YOUROWN_CHAT_MANAGED_ACTIVATION"
+	configEnvironment         = "KAGENT_CONFIG_JSON"
+	agentCardEnvironment      = "KAGENT_AGENT_CARD_JSON"
 )
 
 var activationPattern = regexp.MustCompile(`^sha256:([0-9a-f]{64})$`)
@@ -69,13 +72,18 @@ func Execute(ctx context.Context, arguments []string, stdout, stderr io.Writer) 
 	if err != nil {
 		return fmt.Errorf("resolve managed runtime state directory: %w", err)
 	}
-	activation := os.Getenv(activationEnvironment)
+	configJSON, agentCardJSON, activation, readinessToken, err := loadLaunchInput(
+		container, managedruntimeinput.ContainerDirectory, managedruntimeinput.ContainerSecretDirectory,
+	)
+	if err != nil {
+		return err
+	}
 	stateFile, err := managedStateFile(cache, activation)
 	if err != nil {
 		return err
 	}
 	configured, err := bridge.DecodeManagedRuntimeConfig(
-		[]byte(os.Getenv("KAGENT_CONFIG_JSON")), []byte(os.Getenv("KAGENT_AGENT_CARD_JSON")), workspace, stateFile,
+		configJSON, agentCardJSON, workspace, stateFile,
 	)
 	if err != nil {
 		return err
@@ -84,7 +92,7 @@ func Execute(ctx context.Context, arguments []string, stdout, stderr io.Writer) 
 	configured.ClaudeBinary = os.Getenv("CLAUDE_BIN")
 	configured.CodexSandbox = managedDefault(os.Getenv("CODEX_SANDBOX"), "workspace-write")
 	configured.ClaudePermissionMode = managedDefault(os.Getenv("CLAUDE_PERMISSION_MODE"), "dontAsk")
-	configured.ReadinessToken = os.Getenv(readinessTokenEnvironment)
+	configured.ReadinessToken = readinessToken
 	configured.Activation = activation
 	runtime, err := bridge.NewManagedRuntimeServer(configured)
 	if err != nil {
@@ -122,6 +130,23 @@ func Execute(ctx context.Context, arguments []string, stdout, stderr io.Writer) 
 		}
 		return fmt.Errorf("serve managed A2A runtime: %w", err)
 	}
+}
+
+func loadLaunchInput(container bool, containerDirectory, containerSecretDirectory string) ([]byte, []byte, string, string, error) {
+	if !container {
+		return []byte(os.Getenv(configEnvironment)), []byte(os.Getenv(agentCardEnvironment)),
+			os.Getenv(activationEnvironment), os.Getenv(readinessTokenEnvironment), nil
+	}
+	for _, name := range []string{configEnvironment, agentCardEnvironment, activationEnvironment, readinessTokenEnvironment} {
+		if _, present := os.LookupEnv(name); present {
+			return nil, nil, "", "", fmt.Errorf("managed container runtime rejects declarative environment input")
+		}
+	}
+	input, err := managedruntimeinput.ConsumeDirectories(containerDirectory, containerSecretDirectory)
+	if err != nil {
+		return nil, nil, "", "", err
+	}
+	return input.ConfigJSON, input.AgentCardJSON, input.Activation, input.TransportToken, nil
 }
 
 func managedStateFile(cache, activation string) (string, error) {
