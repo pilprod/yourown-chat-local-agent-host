@@ -63,6 +63,21 @@ var (
 // The callback error is intentionally not propagated into session diagnostics.
 type ExecutionAcceptor func(ctx context.Context, conn net.Conn) error
 
+// ActorIngressAcceptor serves one broker-opened ACTOR_INGRESS byte stream for
+// the exact active runtime in an advertised slot. The broker has already
+// fenced the Actor UID, Worker assignment, and provider session generation;
+// the callback must never reconnect the stream to a replacement runtime.
+type ActorIngressAcceptor func(ctx context.Context, conn net.Conn) error
+
+// SessionAcceptors keeps the execution-control and Actor data planes explicit.
+// EXECUTION_GRPC is mandatory for every advertised slot. ACTOR_INGRESS may be
+// omitted only by compatibility callers that intentionally reject runtime
+// traffic while preserving their existing Connect behavior.
+type SessionAcceptors struct {
+	ExecutionGRPC map[string]ExecutionAcceptor
+	ActorIngress  map[string]ActorIngressAcceptor
+}
+
 // RunSession consumes one short-lived SessionGrant and runs one authenticated
 // ExternalProviderBroker.Connect stream until its context or transport ends.
 // The token is attached only as Bearer metadata; Hello contains only the
@@ -74,6 +89,31 @@ func RunSession(
 	grant *managed.SessionGrant,
 	advertisement managed.ConnectAdvertisement,
 	acceptors map[string]ExecutionAcceptor,
+) error {
+	return runSession(ctx, rpc, registrationUID, grant, advertisement, SessionAcceptors{ExecutionGRPC: acceptors}, false)
+}
+
+// RunSessionWithAcceptors runs the complete managed ExternalSlot session,
+// including the cluster-to-local Actor ingress data plane.
+func RunSessionWithAcceptors(
+	ctx context.Context,
+	rpc externalproviderpb.ExternalProviderBrokerClient,
+	registrationUID string,
+	grant *managed.SessionGrant,
+	advertisement managed.ConnectAdvertisement,
+	acceptors SessionAcceptors,
+) error {
+	return runSession(ctx, rpc, registrationUID, grant, advertisement, acceptors, true)
+}
+
+func runSession(
+	ctx context.Context,
+	rpc externalproviderpb.ExternalProviderBrokerClient,
+	registrationUID string,
+	grant *managed.SessionGrant,
+	advertisement managed.ConnectAdvertisement,
+	acceptors SessionAcceptors,
+	requireActorIngress bool,
 ) error {
 	if grant != nil {
 		defer grant.Destroy()
@@ -88,7 +128,7 @@ func RunSession(
 		return fmt.Errorf("managed Substrate session client is required")
 	}
 
-	prepared, err := prepareSession(registrationUID, grant, advertisement, acceptors)
+	prepared, err := prepareSessionAcceptors(registrationUID, grant, advertisement, acceptors, requireActorIngress)
 	if err != nil {
 		return err
 	}
@@ -123,11 +163,12 @@ func RunSession(
 }
 
 type preparedSession struct {
-	registrationUID string
-	policyDigest    string
-	slots           []managed.AdvertisedSlot
-	slotSet         map[string]struct{}
-	acceptors       map[string]ExecutionAcceptor
+	registrationUID    string
+	policyDigest       string
+	slots              []managed.AdvertisedSlot
+	slotSet            map[string]struct{}
+	executionAcceptors map[string]ExecutionAcceptor
+	ingressAcceptors   map[string]ActorIngressAcceptor
 }
 
 func prepareSession(
@@ -135,6 +176,25 @@ func prepareSession(
 	grant *managed.SessionGrant,
 	advertisement managed.ConnectAdvertisement,
 	acceptors map[string]ExecutionAcceptor,
+) (preparedSession, error) {
+	return prepareSessionAcceptors(registrationUID, grant, advertisement, SessionAcceptors{ExecutionGRPC: acceptors}, false)
+}
+
+func prepareSessionWithAcceptors(
+	registrationUID string,
+	grant *managed.SessionGrant,
+	advertisement managed.ConnectAdvertisement,
+	acceptors SessionAcceptors,
+) (preparedSession, error) {
+	return prepareSessionAcceptors(registrationUID, grant, advertisement, acceptors, true)
+}
+
+func prepareSessionAcceptors(
+	registrationUID string,
+	grant *managed.SessionGrant,
+	advertisement managed.ConnectAdvertisement,
+	acceptors SessionAcceptors,
+	requireActorIngress bool,
 ) (preparedSession, error) {
 	if !validExternalIdentity(registrationUID) {
 		return preparedSession{}, fmt.Errorf("managed Substrate registration UID is invalid")
@@ -190,22 +250,33 @@ func prepareSession(
 		slotSet[slot.SlotID] = struct{}{}
 	}
 
-	ownedAcceptors := make(map[string]ExecutionAcceptor, len(acceptors))
-	if len(acceptors) != len(slotSet) {
+	ownedExecution := make(map[string]ExecutionAcceptor, len(acceptors.ExecutionGRPC))
+	if len(acceptors.ExecutionGRPC) != len(slotSet) {
 		return preparedSession{}, fmt.Errorf("managed Substrate execution acceptors must exactly match advertised slots")
 	}
-	for slotID, acceptor := range acceptors {
+	for slotID, acceptor := range acceptors.ExecutionGRPC {
 		if _, advertised := slotSet[slotID]; !advertised || acceptor == nil {
 			return preparedSession{}, fmt.Errorf("managed Substrate execution acceptors must exactly match advertised slots")
 		}
-		ownedAcceptors[slotID] = acceptor
+		ownedExecution[slotID] = acceptor
+	}
+	ownedIngress := make(map[string]ActorIngressAcceptor, len(acceptors.ActorIngress))
+	if len(acceptors.ActorIngress) != len(slotSet) && (requireActorIngress || len(acceptors.ActorIngress) != 0) {
+		return preparedSession{}, fmt.Errorf("managed Substrate Actor ingress acceptors must exactly match advertised slots")
+	}
+	for slotID, acceptor := range acceptors.ActorIngress {
+		if _, advertised := slotSet[slotID]; !advertised || acceptor == nil {
+			return preparedSession{}, fmt.Errorf("managed Substrate Actor ingress acceptors must exactly match advertised slots")
+		}
+		ownedIngress[slotID] = acceptor
 	}
 	return preparedSession{
-		registrationUID: registrationUID,
-		policyDigest:    advertisement.PolicyDigest,
-		slots:           slots,
-		slotSet:         slotSet,
-		acceptors:       ownedAcceptors,
+		registrationUID:    registrationUID,
+		policyDigest:       advertisement.PolicyDigest,
+		slots:              slots,
+		slotSet:            slotSet,
+		executionAcceptors: ownedExecution,
+		ingressAcceptors:   ownedIngress,
 	}, nil
 }
 
@@ -409,24 +480,35 @@ func (session *liveSession) applyServerOpen(open *externalproviderpb.OpenChannel
 		return protocolViolation("server exceeded max_open_channels")
 	}
 
-	if open.GetKind() == externalproviderpb.ChannelKind_CHANNEL_KIND_ACTOR_INGRESS {
-		session.channels[channelID] = &executionChannel{phase: executionChannelTerminal, slotID: open.GetSlotId()}
-		session.stateMu.Unlock()
-		return session.sendFrame(session.ctx, session.clientFrame(&externalproviderpb.ClientFrame{Frame: &externalproviderpb.ClientFrame_OpenAck{OpenAck: &externalproviderpb.OpenChannelAck{
-			ChannelId:    channelID,
-			Accepted:     false,
-			ErrorMessage: "actor ingress is not supported",
-		}}}))
-	}
-	if open.GetKind() != externalproviderpb.ChannelKind_CHANNEL_KIND_EXECUTION_GRPC {
+	var acceptor ExecutionAcceptor
+	switch open.GetKind() {
+	case externalproviderpb.ChannelKind_CHANNEL_KIND_ACTOR_INGRESS:
+		ingress := session.config.ingressAcceptors[open.GetSlotId()]
+		if ingress != nil {
+			acceptor = ExecutionAcceptor(ingress)
+		}
+		if acceptor == nil {
+			session.channels[channelID] = &executionChannel{phase: executionChannelTerminal, slotID: open.GetSlotId()}
+			session.stateMu.Unlock()
+			return session.sendFrame(session.ctx, session.clientFrame(&externalproviderpb.ClientFrame{Frame: &externalproviderpb.ClientFrame_OpenAck{OpenAck: &externalproviderpb.OpenChannelAck{
+				ChannelId:    channelID,
+				Accepted:     false,
+				ErrorMessage: "actor ingress is not supported",
+			}}}))
+		}
+	case externalproviderpb.ChannelKind_CHANNEL_KIND_EXECUTION_GRPC:
+		acceptor = session.config.executionAcceptors[open.GetSlotId()]
+	default:
 		session.stateMu.Unlock()
 		return protocolViolation("server Open channel kind is invalid")
 	}
-	acceptor := session.config.acceptors[open.GetSlotId()]
 	if acceptor == nil {
 		session.stateMu.Unlock()
-		return protocolViolation("server Open has no execution acceptor")
+		return protocolViolation("server Open has no channel acceptor")
 	}
+	// Accepted ingress and execution channels share identical bounded byte-
+	// stream semantics from this point; their authority remains separated in
+	// the maps above.
 	connection := newExecutionConn(session, channelID, executionReceiveQueueDepth)
 	callbackContext, cancelCallback := context.WithCancelCause(session.ctx)
 	channel := &executionChannel{

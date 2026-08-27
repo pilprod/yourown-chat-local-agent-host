@@ -344,6 +344,123 @@ func TestRunSessionRejectsActorIngressAndAnswersHeartbeat(t *testing.T) {
 	}
 }
 
+func TestRunSessionAcceptsActorIngressAndKeepsSessionUsable(t *testing.T) {
+	verified := make(chan struct{})
+	rpc, scriptResults, cleanup := startScriptedBroker(t, func(stream grpc.BidiStreamingServer[externalproviderpb.ClientFrame, externalproviderpb.ServerFrame]) error {
+		if _, err := receiveHello(stream); err != nil {
+			return err
+		}
+		if err := sendReady(stream, 4, 2, 1024); err != nil {
+			return err
+		}
+		if err := sendServerOpen(stream, 4, 2, externalproviderpb.ChannelKind_CHANNEL_KIND_ACTOR_INGRESS, "slot-a"); err != nil {
+			return err
+		}
+		ack, err := stream.Recv()
+		if err != nil || !ack.GetOpenAck().GetAccepted() || ack.GetOpenAck().GetChannelId() != 2 || ack.GetOpenAck().GetErrorMessage() != "" {
+			return fmt.Errorf("ACTOR_INGRESS was not accepted: %v", err)
+		}
+		if err := stream.Send(&externalproviderpb.ServerFrame{
+			SessionGeneration: 4,
+			Frame: &externalproviderpb.ServerFrame_Data{Data: &externalproviderpb.ChannelData{
+				ChannelId: 2, Data: []byte("ping"),
+			}},
+		}); err != nil {
+			return err
+		}
+		if err := stream.Send(&externalproviderpb.ServerFrame{
+			SessionGeneration: 4,
+			Frame:             &externalproviderpb.ServerFrame_HalfClose{HalfClose: &externalproviderpb.HalfCloseChannel{ChannelId: 2}},
+		}); err != nil {
+			return err
+		}
+		response, err := stream.Recv()
+		if err != nil || response.GetData().GetChannelId() != 2 || string(response.GetData().GetData()) != "pong" {
+			return fmt.Errorf("Actor ingress response was invalid: %v", err)
+		}
+		halfClose, err := stream.Recv()
+		if err != nil || halfClose.GetHalfClose().GetChannelId() != 2 {
+			return fmt.Errorf("Actor ingress half-close was invalid: %v", err)
+		}
+		if err := stream.Send(&externalproviderpb.ServerFrame{
+			SessionGeneration: 4,
+			Frame:             &externalproviderpb.ServerFrame_Heartbeat{Heartbeat: &externalproviderpb.Heartbeat{Nonce: 45}},
+		}); err != nil {
+			return err
+		}
+		heartbeat, err := stream.Recv()
+		if err != nil || heartbeat.GetHeartbeat().GetNonce() != 45 || !heartbeat.GetHeartbeat().GetAcknowledgement() {
+			return fmt.Errorf("session did not remain usable after Actor ingress: %v", err)
+		}
+		close(verified)
+		<-stream.Context().Done()
+		return nil
+	})
+	defer cleanup()
+
+	grant, advertisement := newSessionInputs(t, "slot-a")
+	ingressResult := make(chan error, 1)
+	acceptors := SessionAcceptors{
+		ExecutionGRPC: blockingAcceptors("slot-a"),
+		ActorIngress: map[string]ActorIngressAcceptor{"slot-a": func(callbackContext context.Context, connection net.Conn) error {
+			if outgoing, _ := metadata.FromOutgoingContext(callbackContext); len(outgoing.Get(authorizationMetadataKey)) != 0 {
+				err := fmt.Errorf("Actor ingress callback inherited authorization metadata")
+				ingressResult <- err
+				return err
+			}
+			payload, err := io.ReadAll(connection)
+			if err == nil && string(payload) != "ping" {
+				err = fmt.Errorf("Actor ingress payload = %q", payload)
+			}
+			if err == nil {
+				_, err = connection.Write([]byte("pong"))
+			}
+			if err == nil {
+				closeWriter, ok := connection.(interface{ CloseWrite() error })
+				if !ok {
+					err = fmt.Errorf("Actor ingress connection does not implement CloseWrite")
+				} else {
+					err = closeWriter.CloseWrite()
+				}
+			}
+			ingressResult <- err
+			return err
+		}},
+	}
+	ctx, cancel := context.WithCancel(metadata.NewOutgoingContext(context.Background(), metadata.Pairs(authorizationMetadataKey, "Bearer caller-value")))
+	result := make(chan error, 1)
+	go func() {
+		result <- RunSessionWithAcceptors(ctx, rpc, testRegistration, grant, advertisement, acceptors)
+	}()
+	if err := waitTestResult(t, ingressResult); err != nil {
+		t.Fatalf("Actor ingress acceptor error = %v", err)
+	}
+	waitTestResult(t, verified)
+	cancel()
+	if err := waitTestResult(t, result); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunSessionWithAcceptors() error = %v, want context.Canceled", err)
+	}
+	if err := waitTestResult(t, scriptResults); err != nil {
+		t.Fatalf("broker script error = %v", err)
+	}
+}
+
+func TestPrepareSessionRequiresExactActorIngressAcceptors(t *testing.T) {
+	for _, ingress := range []map[string]ActorIngressAcceptor{
+		nil,
+		{"slot-a": func(context.Context, net.Conn) error { return nil }},
+	} {
+		grant, advertisement := newSessionInputs(t, "slot-a", "slot-b")
+		_, err := prepareSessionWithAcceptors(testRegistration, grant, advertisement, SessionAcceptors{
+			ExecutionGRPC: blockingAcceptors("slot-a", "slot-b"),
+			ActorIngress:  ingress,
+		})
+		if err == nil || !strings.Contains(err.Error(), "Actor ingress acceptors") {
+			t.Fatalf("prepareSessionWithAcceptors() error = %v, want exact Actor ingress set rejection", err)
+		}
+	}
+}
+
 func TestRunSessionRejectsInvalidReadyAndPostReadyFrames(t *testing.T) {
 	tests := []struct {
 		name  string
