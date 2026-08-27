@@ -4,17 +4,24 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managed"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntime"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimepolicy"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
 )
 
-// NewRuntimeConfigBinder freezes one already owner-bound runtime policy and
-// returns the post-Broker-Ready generation adapter used by NewFactory. The v1
-// production adapter intentionally supports native slots only: Docker remains
-// fail-closed until its owner-pinned workspace and provider authentication
-// mounts are part of the container policy contract.
-func NewRuntimeConfigBinder(bound managedruntimepolicy.BoundPlan) (ConfigBinder, error) {
+// NewRuntimeConfigBinder authoritatively binds and freezes one owner policy to
+// its exact advertised plan, then returns the post-Broker-Ready generation
+// adapter used by NewFactory. It deliberately does not accept an exported
+// BoundPlan: callers cannot bypass cross-slot path and auth-home isolation by
+// mutating an earlier projection. The v1 production adapter intentionally
+// supports native slots only; Docker remains fail-closed until its owner-pinned
+// workspace and provider authentication mounts are part of the contract.
+func NewRuntimeConfigBinder(policy managedruntimepolicy.Policy, plan managed.Plan) (ConfigBinder, error) {
+	bound, err := managedruntimepolicy.Bind(policy, plan)
+	if err != nil {
+		return nil, fmt.Errorf("bind managed runtime owner policy: %w", err)
+	}
 	if len(bound.Slots) == 0 {
 		return nil, fmt.Errorf("managed runtime bound plan has no slots")
 	}

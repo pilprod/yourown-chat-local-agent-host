@@ -4,23 +4,24 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managed"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimepolicy"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
 )
 
 func TestRuntimeConfigBinderFreezesExactNativeOwnerPolicy(t *testing.T) {
-	bound := nativeBoundPlanForTest()
-	binder, err := NewRuntimeConfigBinder(bound)
+	policy, plan := nativePolicyAndPlanForTest()
+	binder, err := NewRuntimeConfigBinder(policy, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
-	bound.Slots[0].Image = "changed"
-	bound.Slots[0].ProviderHome = "/changed"
-	bound.Slots[0].Native.ProviderExecutable = "/changed"
-	bound.Slots[0].Native.FixedArgs[0] = "changed"
+	policy.Capacities[0].Image = "changed"
+	policy.Capacities[0].ProviderHome = "/changed"
+	policy.Capacities[0].Native.ProviderExecutable = "/changed"
+	policy.Capacities[0].Native.FixedArgs[0] = "changed"
+	plan.Slots[0].WorkspaceDirectory = "/changed"
 
 	configs, err := binder(17)
 	if err != nil {
@@ -30,7 +31,12 @@ func TestRuntimeConfigBinderFreezesExactNativeOwnerPolicy(t *testing.T) {
 		t.Fatalf("bound configs = %d", len(configs))
 	}
 	config := configs[0]
-	slot := nativeBoundPlanForTest().Slots[0]
+	wantPolicy, wantPlan := nativePolicyAndPlanForTest()
+	bound, err := managedruntimepolicy.Bind(wantPolicy, wantPlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := bound.Slots[0]
 	if config.SlotID != slot.ID || config.Generation != 17 || config.Runtime != slot.Runtime || config.Launcher != runner.ModeNative ||
 		config.SlotDirectory != slot.SlotDirectory || config.Workspace != slot.WorkspaceDirectory || config.Native.Image != slot.Image ||
 		config.Native.Executable != slot.Native.RuntimeExecutable || config.Native.ProviderExecutable != slot.Native.ProviderExecutable ||
@@ -55,34 +61,37 @@ func TestRuntimeConfigBinderFreezesExactNativeOwnerPolicy(t *testing.T) {
 func TestRuntimeConfigBinderRejectsUnsupportedOrAmbiguousPolicy(t *testing.T) {
 	tests := []struct {
 		name   string
-		bound  managedruntimepolicy.BoundPlan
+		mutate func(*managedruntimepolicy.Policy, *managed.Plan)
 		needle string
 	}{
-		{name: "empty", bound: managedruntimepolicy.BoundPlan{}, needle: "no slots"},
-		{name: "changed child command", bound: func() managedruntimepolicy.BoundPlan {
-			bound := nativeBoundPlanForTest()
-			bound.Slots[0].Native.FixedArgs = []string{"serve"}
-			return bound
-		}(), needle: "fixed client-local child command"},
-		{name: "missing native variant", bound: func() managedruntimepolicy.BoundPlan {
-			bound := nativeBoundPlanForTest()
-			bound.Slots[0].Native = nil
-			return bound
-		}(), needle: "native runtime policy variant is incomplete"},
-		{name: "docker", bound: managedruntimepolicy.BoundPlan{Slots: []managedruntimepolicy.BoundSlot{{
-			ID: "claude-0000", Runtime: materialize.ProviderClaude, Launcher: runner.ModeDocker,
-			Docker: &managedruntimepolicy.BoundDocker{DockerExecutable: "/usr/local/bin/docker", Network: "bridge"},
-		}}}, needle: "Docker runtime policy is not available"},
+		{name: "changed child command", mutate: func(policy *managedruntimepolicy.Policy, _ *managed.Plan) {
+			policy.Capacities[0].Native.FixedArgs = []string{"serve"}
+		}, needle: "fixed client-local child command"},
+		{name: "missing native variant", mutate: func(policy *managedruntimepolicy.Policy, _ *managed.Plan) {
+			policy.Capacities[0].Native = nil
+		}, needle: "must contain only native launcher policy"},
+		{name: "provider root overlaps managed root", mutate: func(policy *managedruntimepolicy.Policy, _ *managed.Plan) {
+			policy.Capacities[0].ProviderHome = "/private/managed"
+		}, needle: "providerHome must not overlap"},
+		{name: "docker", mutate: func(policy *managedruntimepolicy.Policy, plan *managed.Plan) {
+			policy.Capacities[0].Launcher = runner.ModeDocker
+			policy.Capacities[0].Native = nil
+			policy.Capacities[0].Docker = &managedruntimepolicy.Docker{DockerExecutable: "/usr/local/bin/docker", Network: "bridge"}
+			plan.Slots[0].Launcher = runner.ModeDocker
+		}, needle: "Docker runtime policy is not available"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if _, err := NewRuntimeConfigBinder(test.bound); err == nil || !strings.Contains(err.Error(), test.needle) {
+			policy, plan := nativePolicyAndPlanForTest()
+			test.mutate(&policy, &plan)
+			if _, err := NewRuntimeConfigBinder(policy, plan); err == nil || !strings.Contains(err.Error(), test.needle) {
 				t.Fatalf("NewRuntimeConfigBinder() error = %v", err)
 			}
 		})
 	}
 
-	binder, err := NewRuntimeConfigBinder(nativeBoundPlanForTest())
+	policy, plan := nativePolicyAndPlanForTest()
+	binder, err := NewRuntimeConfigBinder(policy, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,16 +100,20 @@ func TestRuntimeConfigBinderRejectsUnsupportedOrAmbiguousPolicy(t *testing.T) {
 	}
 }
 
-func nativeBoundPlanForTest() managedruntimepolicy.BoundPlan {
-	return managedruntimepolicy.BoundPlan{Slots: []managedruntimepolicy.BoundSlot{{
-		ID: "codex-0000", CapacityID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative,
-		SlotDirectory: "/private/managed/slots/codex-0000", WorkspaceDirectory: "/private/managed/workspaces/codex-0000",
-		ProviderHome: "/private/provider/codex/codex-0000", Image: "registry.example/runtime@sha256:" + strings.Repeat("a", 64),
-		StopTimeout: 45 * time.Second,
-		Native: &managedruntimepolicy.BoundNative{
+func nativePolicyAndPlanForTest() (managedruntimepolicy.Policy, managed.Plan) {
+	policy := managedruntimepolicy.Policy{Version: managedruntimepolicy.VersionV1, Capacities: []managedruntimepolicy.Capacity{{
+		ID: "codex", Launcher: runner.ModeNative,
+		Image: "registry.example/runtime@sha256:" + strings.Repeat("a", 64), ProviderHome: "/private/provider/codex",
+		StopTimeoutSeconds: 45,
+		Native: &managedruntimepolicy.Native{
 			RuntimeExecutable: "/opt/yourown-chat/client-local", ProviderExecutable: "/opt/codex/codex",
-			FixedArgs: []string{"managed", "runtime", "serve"}, ListenAddress: "127.0.0.1:18080",
-			ReadinessURL: "http://127.0.0.1:18080/readyz",
+			FixedArgs: []string{"managed", "runtime", "serve"}, ReadinessPortBase: 18080,
 		},
 	}}}
+	plan := managed.Plan{Capacities: 1, Slots: []managed.Slot{{
+		ID: "codex-0000", CapacityID: "codex", Ordinal: 0, Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative,
+		SlotProfileID: "codex-native", SlotDirectory: "/private/managed/slots/codex-0000",
+		WorkspaceDirectory: "/private/managed/workspaces/codex-0000",
+	}}}
+	return policy, plan
 }

@@ -596,6 +596,48 @@ func TestNativeRejectsUnsafeProviderFilesystemBeforeProcessStart(t *testing.T) {
 	}
 }
 
+func TestNativeRejectsExecutablesInsideAgentWritableBoundaries(t *testing.T) {
+	for _, executable := range []string{"runtime", "provider"} {
+		for _, boundary := range []string{"slot", "workspace", "provider-home"} {
+			t.Run(executable+"-inside-"+boundary, func(t *testing.T) {
+				config := nativeConfigForTest(t)
+				root := map[string]string{
+					"slot": config.SlotDirectory, "workspace": config.Workspace, "provider-home": config.Native.ProviderHome,
+				}[boundary]
+				path := filepath.Join(root, executable+"-executable")
+				if err := os.WriteFile(path, []byte("agent-writable executable"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if executable == "runtime" {
+					config.Native.Executable = path
+				} else {
+					config.Native.ProviderExecutable = path
+				}
+				executor := &fakeExecutor{
+					lookPath: config.Native.Executable,
+					start: func(context.Context, runner.Command) (runner.Process, error) {
+						return newFakeProcess(), nil
+					},
+				}
+				controller, err := NewSlotController(config, executor, &fakeProbe{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				activation := captureActivation(t, materialize.ProviderCodex, testActorUID, testImage, validConfigJSON(materialize.ProviderCodex), 0, 0)
+				if err := controller.Start(context.Background(), activation); err == nil || !strings.Contains(err.Error(), "outside writable") {
+					t.Fatalf("Start() error = %v", err)
+				}
+				if len(executor.startCommands()) != 0 {
+					t.Fatal("agent-writable executable reached native process start")
+				}
+				if err := controller.Drain(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+}
+
 func TestNativeClaudeReceivesOnlyClaudeAuthenticationHome(t *testing.T) {
 	config := nativeConfigForTest(t)
 	config.Runtime = materialize.ProviderClaude

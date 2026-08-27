@@ -130,6 +130,13 @@ func validateSlotFilesystem(config Config) error {
 		if pathContains(slot, providerHome) || pathContains(providerHome, slot) || pathContains(workspace, providerHome) || pathContains(providerHome, workspace) {
 			return fmt.Errorf("native managed provider home, workspace, and private slot directory must not overlap")
 		}
+		for _, executable := range []string{config.Native.Executable, config.Native.ProviderExecutable} {
+			for _, writableBoundary := range []string{slot, workspace, providerHome} {
+				if pathContains(writableBoundary, executable) {
+					return fmt.Errorf("native managed executables must be outside writable slot, workspace, and provider home boundaries")
+				}
+			}
+		}
 	}
 	return nil
 }
