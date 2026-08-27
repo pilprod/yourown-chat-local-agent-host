@@ -152,3 +152,10 @@ protocol is available.
 Doctor prints only the cluster profile ID and revision plus capacity and slot
 counts. It never prints the endpoint, SNI, CA bundle, local paths, or
 credentials.
+
+The managed authentication package can safely read a future single-use
+enrollment credential from an explicitly selected absolute owner-only file.
+It accepts one canonical credential with an optional terminal LF or CRLF, does
+not accept credentials through argv or environment variables, and never
+deletes the source file implicitly. No CLI enrollment command is exposed until
+the real Substrate broker adapter is available.
