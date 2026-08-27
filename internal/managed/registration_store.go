@@ -145,8 +145,9 @@ func (state *RegistrationState) UnmarshalJSON(_ []byte) error {
 // root. It defines only local storage semantics; it is not an enrollment or
 // session protocol. A single process must own a registration root at a time.
 type RegistrationStore struct {
-	mu   sync.Mutex
-	root string
+	mu           sync.Mutex
+	root         string
+	expectedRoot os.FileInfo
 }
 
 // NewRegistrationStore creates or validates an owner-private 0700 root and
@@ -154,6 +155,10 @@ type RegistrationStore struct {
 // interruption. The root itself and the state file must not be symbolic links.
 // Parent symbolic links are resolved once, and the resolved root is retained.
 func NewRegistrationStore(rootPath string) (*RegistrationStore, error) {
+	return newRegistrationStore(rootPath, nil)
+}
+
+func newRegistrationStore(rootPath string, expectedRoot os.FileInfo) (*RegistrationStore, error) {
 	if strings.TrimSpace(rootPath) == "" || !filepath.IsAbs(rootPath) || filepath.Clean(rootPath) != rootPath {
 		return nil, fmt.Errorf("managed registration root must be an absolute normalized path")
 	}
@@ -178,7 +183,7 @@ func NewRegistrationStore(rootPath string) (*RegistrationStore, error) {
 	if err := validateRegistrationRoot(resolved); err != nil {
 		return nil, err
 	}
-	store := &RegistrationStore{root: resolved}
+	store := &RegistrationStore{root: resolved, expectedRoot: expectedRoot}
 	root, rootInfo, err := store.openRoot()
 	if err != nil {
 		return nil, err
@@ -432,12 +437,15 @@ func (store *RegistrationStore) openRoot() (*os.Root, os.FileInfo, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("inspect managed registration root: %w", err)
 	}
+	if store.expectedRoot != nil && !os.SameFile(store.expectedRoot, rootInfo) {
+		return nil, nil, fmt.Errorf("managed registration root no longer matches the process lease")
+	}
 	root, err := os.OpenRoot(store.root)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open managed registration root: %w", err)
 	}
 	openedInfo, err := root.Stat(".")
-	if err != nil || !os.SameFile(rootInfo, openedInfo) {
+	if err != nil || !os.SameFile(rootInfo, openedInfo) || store.expectedRoot != nil && !os.SameFile(store.expectedRoot, openedInfo) {
 		_ = root.Close()
 		return nil, nil, fmt.Errorf("managed registration root changed while it was opened")
 	}

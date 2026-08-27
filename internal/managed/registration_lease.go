@@ -9,20 +9,20 @@ import (
 	"sync"
 )
 
-const registrationLockFileName = ".managed-registration.lock"
-
 // ErrRegistrationBusy reports that another client-local process owns the
 // enrollment/connect authority for the same durable registration root.
 var ErrRegistrationBusy = errors.New("managed registration root is already in use")
 
 // RegistrationLease is the process-wide advisory lock for one registration
-// root. The persistent file is not authority; only the open locked descriptor
-// is, so process death releases the lease automatically.
+// root inode. Only the open locked directory descriptor is authority, so
+// process death releases the lease automatically and no replaceable lock-file
+// inode can split ownership.
 type RegistrationLease struct {
-	file *os.File
-	root string
-	once sync.Once
-	err  error
+	file         *os.File
+	root         string
+	rootIdentity os.FileInfo
+	once         sync.Once
+	err          error
 }
 
 // OpenLeasedRegistrationStore acquires the process lease before the store can
@@ -32,7 +32,7 @@ func OpenLeasedRegistrationStore(rootPath string) (*RegistrationStore, *Registra
 	if err != nil {
 		return nil, nil, err
 	}
-	store, err := NewRegistrationStore(lease.root)
+	store, err := newRegistrationStore(lease.root, lease.rootIdentity)
 	if err != nil {
 		_ = lease.Release()
 		return nil, nil, err
@@ -50,6 +50,13 @@ func AcquireRegistrationLease(rootPath string) (*RegistrationLease, error) {
 	}
 	if err := os.Mkdir(rootPath, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, fmt.Errorf("create managed registration root: %w", err)
+	}
+	linkInfo, err := os.Lstat(rootPath)
+	if err != nil {
+		return nil, fmt.Errorf("inspect managed registration root: %w", err)
+	}
+	if linkInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("managed registration root must not be a symbolic link")
 	}
 	resolved, err := filepath.EvalSymlinks(rootPath)
 	if err != nil {
@@ -73,18 +80,9 @@ func AcquireRegistrationLease(rootPath string) (*RegistrationLease, error) {
 		return nil, fmt.Errorf("managed registration root changed while it was opened")
 	}
 
-	identity, statErr := root.Lstat(registrationLockFileName)
-	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return nil, fmt.Errorf("inspect managed registration lock: %w", statErr)
-	}
-	if statErr == nil {
-		if err := validateRegistrationFileInfo(identity, "managed registration lock"); err != nil {
-			return nil, err
-		}
-	}
-	file, err := root.OpenFile(registrationLockFileName, os.O_CREATE|os.O_RDWR, 0o600)
+	file, err := os.Open(resolved)
 	if err != nil {
-		return nil, fmt.Errorf("open managed registration lock: %w", err)
+		return nil, fmt.Errorf("open managed registration root lease: %w", err)
 	}
 	closeOnError := true
 	defer func() {
@@ -94,20 +92,16 @@ func AcquireRegistrationLease(rootPath string) (*RegistrationLease, error) {
 	}()
 	opened, err := file.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("inspect opened managed registration lock: %w", err)
+		return nil, fmt.Errorf("inspect opened managed registration root lease: %w", err)
 	}
-	pathAfterOpen, err := root.Lstat(registrationLockFileName)
-	if err != nil || pathAfterOpen.Mode()&os.ModeSymlink != 0 || !os.SameFile(opened, pathAfterOpen) {
-		return nil, fmt.Errorf("managed registration lock identity is unsafe")
-	}
-	if err := validateRegistrationFileInfo(opened, "managed registration lock"); err != nil {
-		return nil, err
+	if !opened.IsDir() || !os.SameFile(rootIdentity, opened) || !os.SameFile(openedRoot, opened) {
+		return nil, fmt.Errorf("managed registration root lease identity is unsafe")
 	}
 	if err := tryLockRegistrationFile(file); err != nil {
 		return nil, err
 	}
 	closeOnError = false
-	return &RegistrationLease{file: file, root: resolved}, nil
+	return &RegistrationLease{file: file, root: resolved, rootIdentity: opened}, nil
 }
 
 // Release relinquishes the process lease. It is idempotent.
