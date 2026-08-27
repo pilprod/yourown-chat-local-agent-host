@@ -58,31 +58,55 @@ go build -o "${PWD}/bin/agent-hostctl" ./cmd/agent-hostctl
 go build -o "${PWD}/bin/client-local" ./cmd/client-local
 ```
 
-`client-local` makes the control-authority choice explicit. `client-local byd`
-delegates to the same local-owner A2A runner dispatcher as `agent-hostctl`, but
-uses `--launcher native|docker` so launcher choice is not confused with
-authority. The legacy `agent-hostctl --mode native|docker` contract remains
-unchanged. `client-local managed` exposes a read-only `doctor` plus explicit,
-single-use `enroll` against the TLS-authenticated Substrate external-provider
-Broker. Its internal Connect/Herder transport, native/Docker lifecycle
-controllers, and activation-scoped Actor runtime dialer are implemented, but no
-managed `run` command is exposed until those pieces and provider-aware Actor
-ingress are wired into one provider session. Its single-registration plan
-fails closed above 256 advertised slots;
-larger plans require explicit registration sharding rather than truncation. Its
-v3 owner config advertises runtime capacity, launcher policy, slot count,
-isolated roots, and an explicit reference to a server-issued Substrate slot
-profile. It cannot define that profile, select runner profiles, or carry
-cluster-owned agent desired state; v2 and earlier are rejected rather than
-reinterpreted. See
-[docs/client-local.md](docs/client-local.md) for the strict owner-config format
-and validation boundary. Managed doctor also requires a separate owner-trusted
-ClusterProfile v1. It accepts only a strict HTTPS broker endpoint and either
-system roots or a parsed inline CA bundle, has no insecure or
-Cloudflare-specific mode, and produces a canonical revision. Durable
-registration state v3 binds that profile ID and revision together with the
-immutable server-issued slot-policy projection. v2 and earlier registration
-state is rejected rather than silently migrated.
+`client-local` makes the control-authority choice explicit:
+
+- `client-local byd` keeps lifecycle and A2A exposure under the device owner. It
+  delegates to the same runner dispatcher as `agent-hostctl`.
+- `client-local managed` gives lifecycle authority for advertised slots to one
+  enrolled Substrate external Worker registration. The cluster still cannot
+  choose local executables, paths, provider homes, images, or launcher policy.
+
+`native` and `docker` are launcher choices, not authority modes. BYD spells the
+choice `--launcher native|docker`; the legacy
+`agent-hostctl --mode native|docker` contract remains unchanged.
+
+The managed surface now exposes read-only `doctor`, explicit single-use
+`enroll`, and long-lived `connect`. Production `managed connect` is wired for
+owner-configured native slots: it opens one outbound TLS-authenticated Broker
+`Connect` stream, constructs the exact slot controllers only after Broker
+`Ready`, serves lifecycle and Actor-ingress channels, and drains every
+session-owned controller before returning. It never reconnects automatically;
+a new operator invocation must acquire the registration lease and mint a new
+session. This local wiring is implemented and tested, but it is not a claim that
+any particular Substrate, kagent, or Temporal deployment has passed cluster
+end-to-end validation.
+
+Enrollment requires the same capacity config and runtime policy as connect.
+The client validates both the owner-supplied and resolved registration paths
+against every capacity, slot, workspace, and provider-home root before writing
+the durable refresh credential.
+
+Managed transport is cluster-neutral gRPC over server-authenticated TLS 1.2 or
+newer. ClusterProfile v1 accepts a strict HTTPS Broker endpoint plus either
+system roots or a parsed inline CA bundle; there is no insecure fallback and no
+Cloudflare dependency. Temporal does not connect to `client-local`: Temporal
+workflows coordinate through kagent, while kagent and the cluster-side provider
+path use Substrate to reach the outbound client session.
+
+The single-registration plan fails closed above 256 advertised slots. Owner
+config v3 advertises only runtime capacity, launcher choice, slot count,
+isolated roots, and a reference to a server-issued slot profile. A separate,
+owner-only runtime-policy v1 binds exact executables, image identity, provider
+home roots, fixed child argv, readiness ports, and stop timeouts without giving
+those choices to the cluster. Docker policies are rejected by the production
+binding: managed Docker remains trusted-runtime-only and release-blocked by the
+long-lived writable secret bind, missing workspace/provider/state mounts, and
+absence of a certified managed image. Skills, MCP, and memory integration are
+also later work and non-empty declarations fail closed. See
+[docs/client-local.md](docs/client-local.md) for the exact schemas, per-slot
+provider login, and security boundary. Durable registration state v3 binds the
+ClusterProfile ID and revision to the immutable server-issued slot policy; v2
+and earlier state is rejected rather than silently migrated.
 
 For a native slot, keep host configuration in canonical `AGENT_HOST_*`
 variables and pass credentials only by file path. The manager deliberately
@@ -158,11 +182,11 @@ docker compose \
   stop agent-host
 ```
 
-Model, effort, and speed are not CLI settings. Each discovered Codex or Claude
-Code adapter advertises its validated combinations in its Agent Card, which
-remains the authoritative execution-profile catalog. This first CLI slice
-manages local processes only; remote enrollment and connector readiness will
-be added with the cluster-owned kagent connector rather than simulated here.
+For BYD, model, effort, and speed are not CLI settings. Each discovered Codex or
+Claude Code adapter advertises its validated combinations in its Agent Card,
+which remains the authoritative execution-profile catalog. Managed authority
+uses the separate enrollment and `connect` path described above; it does not
+reinterpret BYD flags or local Agent Cards as cluster lifecycle authority.
 
 ## Run with Docker
 
@@ -181,7 +205,7 @@ The public release target is
 It is intentionally separate from the internal `docker` repository so making
 the client image anonymously readable cannot expose unrelated platform images.
 Set `AGENT_HOST_IMAGE_REF` to a version tag for interactive testing and to an
-immutable `@sha256:...` reference for managed client deployments.
+immutable `@sha256:...` reference for automated BYD deployments.
 
 The image keeps the Codex Apache 2.0 license/NOTICE and Claude Code's published
 license file. Claude Code is copied without modification and every end user
@@ -475,7 +499,11 @@ image must contain `/usr/local/bin/client-local`, declare
 and command-contract tests before managed Docker can be released. Even then,
 the current one-shot token contract leaves a long-lived writable host bind in
 the container; managed Docker remains trusted-runtime-only and release-blocked
-until a bounded bootstrap transport removes that write capability.
+until a bounded bootstrap transport removes that write capability. The
+production binding also lacks owner-pinned workspace, provider-home, and runtime
+state mounts, so subscription-authenticated provider execution remains disabled
+until those mount policies are implemented without accepting paths from the
+cluster.
 
 ## Development
 

@@ -1,7 +1,7 @@
 # client-local authority boundary
 
-`client-local` separates who controls a local agent from how that agent will
-eventually be launched:
+`client-local` separates who controls a local agent from how that agent is
+launched:
 
 - `client-local byd ...` keeps the current device-owner authority and local A2A
   bridge behavior. It uses the same dispatcher as `agent-hostctl`.
@@ -36,7 +36,7 @@ client-local byd run \
 Runner validation, process behavior, environment allowlisting, and output are
 shared with `agent-hostctl`; only the launcher flag and its label differ.
 
-## Managed doctor and enrollment surfaces
+## Managed doctor, enrollment, and connection surfaces
 
 Validate the local capacity and trusted cluster profile without contacting the
 cluster:
@@ -52,16 +52,48 @@ file:
 
 ```bash
 client-local managed enroll \
+  --config /absolute/private/path/managed.json \
+  --runtime-policy /absolute/private/path/runtime-policy.json \
   --cluster-profile /absolute/private/path/cluster.json \
   --state-root /absolute/private/path/registration \
   --enrollment-token-file /absolute/private/path/enrollment-token
 ```
 
-Enrollment performs one TLS-authenticated Broker RPC, persists the returned
-registration identity, refresh credential, and exact slot-policy projection
+The capacity config and runtime policy are required during enrollment so the
+owner-supplied and resolved registration roots can both be proven disjoint from
+every capacity, slot, workspace, and provider-home root before any durable
+credential is written. Enrollment then performs one TLS-authenticated Broker
+RPC, persists the returned registration identity, refresh credential, and
+exact slot-policy projection
 atomically, and never retries an uncertain single-use exchange. It does not
 delete the input token file; the owner decides when to remove it after checking
-the command outcome.
+the command outcome. If durable enrollment succeeded but closing the Broker
+client or releasing the local lease reports an error, the CLI still prints the
+stored outcome, emits an explicit `do not retry` cleanup warning, and exits
+successfully; process exit releases any remaining descriptors.
+
+After enrollment, start one long-lived managed provider session explicitly:
+
+```bash
+client-local managed connect \
+  --config /absolute/private/path/managed.json \
+  --runtime-policy /absolute/private/path/runtime-policy.json \
+  --cluster-profile /absolute/private/path/cluster.json \
+  --state-root /absolute/private/path/registration
+```
+
+`connect` is wired for native capacities. It acquires the durable registration
+lease before minting a session and retains that lease across the complete
+Broker stream and post-stream controller `Drain`; only then are the Broker
+client and registration lease released. It opens one outbound session and has
+no automatic reconnect loop. Any terminal stream, binding, or drain result is
+returned to the operator, who must decide whether and when to invoke `connect`
+again. A Docker capacity fails closed in the local runtime-policy binding before
+the Broker connection is opened.
+
+This command wiring is locally implemented and tested. It is not evidence that
+a particular Substrate deployment, kagent integration, or Temporal workflow has
+passed cluster end-to-end validation.
 
 The capacity config is a trusted node-local owner document, not a kagent or Substrate
 wire type. It advertises capacity and local launcher policy only; it is not an
@@ -118,6 +150,93 @@ and provider CLI. Cluster-owned execution desired state arrives only over the
 authenticated Substrate assignment channel; it is never inferred from this
 owner document. The old v2 and earlier shapes are rejected rather than
 reinterpreted.
+
+## Runtime policy v1 and per-slot provider login
+
+The runtime policy is a second, explicitly selected owner-only document. It is
+not part of the capacity advertisement or any cluster message: it maps each
+capacity ID to exact local executable, image, provider-home, readiness, and stop
+authority. BYD does not load it. The production native shape is exactly:
+
+```json
+{
+  "version": "v1",
+  "capacities": [
+    {
+      "id": "codex-native",
+      "launcher": "native",
+      "image": "registry.example.com/yourown-chat/client-local@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "providerHome": "/absolute/private/path/provider-homes/codex",
+      "stopTimeoutSeconds": 45,
+      "native": {
+        "runtimeExecutable": "/absolute/path/to/client-local",
+        "providerExecutable": "/absolute/path/to/codex",
+        "fixedArgs": ["managed", "runtime", "serve"],
+        "readinessPortBase": 18080
+      }
+    }
+  ]
+}
+```
+
+Every key shown is required and unknown or duplicate keys are rejected.
+Capacity IDs must be sorted and must correspond one-for-one with the capacity
+plan; the launchers must also match. `image` is an exact SHA-256-pinned identity
+that the cluster activation must repeat, even for a native process. Executable
+paths and `providerHome` must be absolute normalized non-root paths.
+Provider-home roots must not overlap one another or any managed capacity root,
+and executables must remain outside every agent-writable capacity and provider
+boundary. `stopTimeoutSeconds` is between 1 and 300. For production native
+binding, `fixedArgs` must be exactly
+`["managed", "runtime", "serve"]`; `--listen` and the derived loopback address
+are appended by the binder. `readinessPortBase + slot ordinal` must stay within
+the TCP port range and must not collide with another capacity.
+
+The v1 parser also defines an exact Docker variant, replacing `native` with:
+
+```json
+{
+  "docker": {
+    "dockerExecutable": "/usr/local/bin/docker",
+    "network": "bridge"
+  }
+}
+```
+
+That schema reserves owner authority without making Docker available through
+production `managed connect`; the native-only binder rejects it until the
+release blockers below are resolved.
+
+`providerHome` is a base directory, not a shared login directory. Binding
+appends the deterministic slot ID, so the example derives
+`/absolute/private/path/provider-homes/codex/codex-native-0000`, then
+`codex-native-0001`, and so on. Create and authenticate every slot separately
+before allowing it to run:
+
+```bash
+install -d -m 700 \
+  /absolute/private/path/provider-homes/codex \
+  /absolute/private/path/provider-homes/codex/codex-native-0000
+
+CODEX_HOME=/absolute/private/path/provider-homes/codex/codex-native-0000 \
+  /absolute/path/to/codex login --device-auth
+```
+
+For a Claude capacity, use its separately derived directory and the owner-pinned
+Claude executable:
+
+```bash
+install -d -m 700 \
+  /absolute/private/path/provider-homes/claude \
+  /absolute/private/path/provider-homes/claude/claude-native-0000
+
+CLAUDE_CONFIG_DIR=/absolute/private/path/provider-homes/claude/claude-native-0000 \
+  /absolute/path/to/claude auth login
+```
+
+The controller exposes only the selected slot home to its provider process. It
+never performs OAuth, copies a login, or shares one provider home between
+replicas; missing or unsafe homes fail closed.
 
 ## Managed runtime domain contract
 
@@ -181,9 +300,10 @@ Default port 443, host case, a DNS root dot, IP spelling, SNI, and CA bundles ar
 normalized before producing canonical JSON and a deterministic
 `sha256:<64-lowercase-hex>` revision. TLS trust is explicit: exactly one of
 `system-roots` or a parsed inline bundle containing only CA certificates.
-There is no insecure mode and no Cloudflare dependency. Both the cluster
-profile and capacity config must be owner-only, stable, regular non-symlink
-files below safe parent directories.
+There is no insecure mode and no Cloudflare dependency: this is a
+cluster-neutral TLS transport contract, not a tunnel-vendor integration. Both
+the cluster profile and capacity config must be owner-only, stable, regular
+non-symlink files below safe parent directories.
 
 The managed Broker transport derives `host:port`, the verified TLS server name,
 and a fresh TLS configuration directly from that normalized profile. It always
@@ -194,6 +314,13 @@ and transport formatting/JSON paths redact the endpoint, SNI, and trust
 material. The connection value itself carries no credential; the Broker
 adapter adds short-lived credentials only as gRPC authorization metadata.
 
+`client-local` connects only to the Substrate Broker described by that profile;
+it does not expose a Temporal endpoint or accept a direct Temporal connection.
+Where Temporal participates in cluster orchestration, Temporal communicates
+with kagent. Kagent and the cluster-side provider path then use Substrate to
+reach the client's outbound Broker session. No client-side Cloudflare component
+is required by that flow.
+
 Durable registration state is v3 and atomically binds the cluster profile ID,
 its exact revision, the refresh credential, and the immutable server-issued
 slot-policy projection. State v2 and earlier is rejected rather than migrated;
@@ -201,15 +328,17 @@ changing the trusted endpoint, SNI, CA, or enrollment policy requires an
 explicit re-enrollment/recovery decision. Minted sessions must repeat the exact
 persisted policy or the client destroys the session grant and fails closed.
 
-The internal Connect client sends a sorted protocol-v2 `ConnectHello`, consumes
-one short-lived session grant, and serves broker-opened `EXECUTION_GRPC`
-channels through a bounded, generation-fenced byte transport. The local Herder
-accepts only digest-pinned, command-free Codex/Claude workload specs with the
-two declarative kagent JSON values; snapshot operations are explicitly
-unsupported. The runtime controller now provides the exact activation-scoped
-dial needed by `ACTOR_INGRESS`, but the provider-session command wiring and
-provider-aware route from kagent remain separate integration work. This slice
-therefore does not expose a managed long-running CLI command yet.
+`client-local managed connect` sends a sorted protocol-v2 `ConnectHello`,
+consumes one short-lived session grant, and serves broker-opened
+`EXECUTION_GRPC` and `ACTOR_INGRESS` channels through bounded,
+generation-fenced byte transports. The local Herder accepts only digest-pinned,
+command-free Codex/Claude workload specs with the two declarative kagent JSON
+values; snapshot operations are explicitly unsupported. After Broker `Ready`,
+the production binding uses its exact `session_generation` to construct every
+advertised native slot controller and installs both acceptors. Stream shutdown
+cancels active channels and drains those controllers before `connect` returns.
+There is deliberately no automatic reconnect or generation rollover inside one
+invocation.
 
 The internal managed runtime controller now provides the launcher boundary
 behind that Herder. It is bound to one advertised slot and one provider-session
@@ -223,15 +352,15 @@ seconds and echoes the random per-launch nonce in
 commit readiness. Every readiness TCP connection writes the mandatory managed
 transport preamble before HTTP bytes, so an unauthenticated caller cannot reach
 the readiness handler. The generation value is the Broker Ready
-`session_generation`, never a local process counter. The session adapter must
-construct the controller only after Broker Ready supplies that generation and
-call `Drain` before discarding it or advancing generations. An owner-only
-advisory lock serializes the slot across client-local processes for the entire
-controller lifetime; ordinary Stop does not release it, while Drain permanently
-fences new starts and releases it. Docker also removes exactly labelled older
-generations before a new launch; native session-loss teardown still requires
-the live controller and is an integration precondition for the eventual
-managed command.
+`session_generation`, never a local process counter. Production
+`managed connect` constructs the controllers only after Ready supplies that
+generation, and its session-owned shutdown callback calls `Drain` before the
+registration lease is released. An owner-only advisory lock serializes the slot
+across client-local processes for the entire controller lifetime; ordinary Stop
+does not release it, while Drain permanently fences new starts and releases it.
+Docker controller code also removes exactly labelled older generations before a
+new launch, although the production connection binding currently rejects
+Docker capacities.
 
 Terminate validates the complete immutable WorkloadSpec projection as
 strictly as Run. A fresh Herder process never treats `current == nil` as proof
@@ -258,13 +387,14 @@ controller from falsely accepting the orphan as its own, but does not terminate
 it.
 
 For `docker`, the activation image must exactly equal the owner's single
-digest-pinned image mapping, and that exact digest must already exist in the selected Docker daemon.
+digest-pinned image mapping, and that exact digest must already exist in the
+selected Docker daemon.
 The controller uses `docker container create` directly with a deterministic
 slot/generation name, ownership, activation, and readiness labels, the explicit
 `bridge` network, a random host-loopback-published readiness port, and exact
-CPU/memory flags. Only an effective local Unix-socket Docker daemon is accepted; ambient
-remote hosts and contexts fail before lifecycle mutation. Containers run as the
-non-root local owner UID/GID, are read-only, capability-free,
+CPU/memory flags. Only an effective local Unix-socket Docker daemon is accepted;
+ambient remote hosts and contexts fail before lifecycle mutation. Containers
+run as the non-root local owner UID/GID, are read-only, capability-free,
 no-new-privileges, PID-bounded, and get only bounded tmpfs scratch paths. A
 root-run controller is rejected rather than launching a root container.
 Workload volumes, host mounts, host networking, mutable tags, and cluster
@@ -342,10 +472,11 @@ protected before HTTP/h2c parsing by the same per-activation transport preamble
 used by readiness and A2A dials. Direct unauthenticated HTTP and gRPC traffic is
 rejected before a handler can observe it.
 
-Skills, MCP grants, plugins, and shared-agent declarations still fail closed in
-the local controller. They will be accepted only after their immutable artifact
-and authenticated relay materializers are connected; no placeholder files or
-fake capabilities are produced.
+Skills, MCP grants, memory references, plugins, and shared-agent declarations
+still fail closed in the local controller. They will be accepted only after
+their immutable artifact, memory, and authenticated relay materializers are
+connected; no placeholder files, implicit local MCP endpoints, or fake
+capabilities are produced.
 
 The controller implements `ActorRuntimeDialer` using the activation's exact
 loopback A2A endpoint: the owner-configured native host/port or Docker's resolved
@@ -353,8 +484,9 @@ host mapping for container port 8081. Admission and post-dial checks fence slot,
 Broker generation, activation digest, endpoint, and nonce. It performs one TCP
 dial, writes the preamble, returns the original half-close-capable TCP
 connection, and never reconnects to a replacement runtime. Empty, starting,
-stopping, unhealthy, or draining slots fail without a network dial. Wiring this
-dialer into the final managed provider-session command remains integration work.
+stopping, unhealthy, or draining slots fail without a network dial. After
+Broker Ready, `managed connect` installs this dialer as the `ACTOR_INGRESS`
+acceptor for every advertised native slot.
 
 ## What doctor proves
 
@@ -366,12 +498,13 @@ dialer into the final managed provider-session command remains integration work.
 - the single-registration advertised-slot bound is respected;
 - slot expansion and private local slot/workspace paths are deterministic.
 
-It does **not** create the configured capacity root, receive or materialize cluster
-desired state, select or probe an executable, check Codex/Claude login, start
-native or Docker launchers, contact kagent, or claim cluster/runtime readiness.
-There are intentionally no managed `run`, `connect`, or `scale` placeholders
-in this slice. Those actions will be exposed only after the provider-neutral
-Substrate lifecycle and actor-ingress path are wired end to end.
+It does **not** load or bind runtime-policy v1, create the configured capacity
+root, receive or materialize cluster desired state, select or probe an
+executable, check Codex/Claude login, start native or Docker launchers, contact
+the Broker or kagent, or claim cluster/runtime readiness. `managed connect` is a
+separate, implemented command that performs those native session operations;
+there is no managed `run` or `scale` command. Neither command by itself proves a
+cluster end-to-end deployment.
 
 Doctor prints only the cluster profile ID and revision plus capacity and slot
 counts. It never prints the endpoint, SNI, CA bundle, local paths, or
