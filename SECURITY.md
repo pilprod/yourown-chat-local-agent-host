@@ -68,6 +68,10 @@ disclosure timeline with the reporter.
   doctor` reads and plans only: it does not
   receive cluster desired state, materialize slots, validate provider login,
   launch a runtime, enroll a node, or contact a cluster.
+- Build managed Broker TLS only from the validated ClusterProfile. The derived
+  transport has no insecure/skip-verification path, uses TLS 1.2 or newer, and
+  must not be formatted or serialized to reveal its endpoint, SNI, or CA
+  material.
 - Pin public client deployments with `AGENT_HOST_IMAGE_REF` set to an immutable
   image digest; moving tags are suitable only for explicit test upgrades.
 - Keep the host, Go toolchain, local clients, tunnel software, and operating

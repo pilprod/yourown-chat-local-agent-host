@@ -167,6 +167,15 @@ There is no insecure mode and no Cloudflare dependency. Both the cluster
 profile and capacity config must be owner-only, stable, regular non-symlink
 files below safe parent directories.
 
+The managed Broker transport derives `host:port`, the verified TLS server name,
+and a fresh TLS configuration directly from that normalized profile. It always
+requires server-authenticated TLS 1.2 or newer. `system-roots` delegates only
+to the operating-system root store; `inline-ca` constructs a private root pool
+from the validated bundle. Returned TLS values do not alias the trusted profile,
+and transport formatting/JSON paths redact the endpoint, SNI, and trust
+material. This is connection configuration only: it does not dial, enroll, or
+send credentials by itself.
+
 Durable registration state is v2 and binds both the cluster profile ID and its
 exact revision. State v1 is rejected rather than migrated; changing the trusted
 endpoint, SNI, or CA requires an explicit re-enrollment/recovery decision.
