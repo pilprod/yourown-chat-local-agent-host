@@ -40,8 +40,8 @@ func LoadEnrollmentCredential(filePath string) (*EphemeralCredential, error) {
 		return nil, fmt.Errorf("resolve managed enrollment credential file: %w", err)
 	}
 	resolved = filepath.Clean(resolved)
-	if err := validateParents(filepath.Dir(resolved)); err != nil {
-		return nil, fmt.Errorf("validate managed enrollment credential parents: %w", err)
+	if err := validateEnrollmentCredentialParents(filepath.Dir(resolved)); err != nil {
+		return nil, err
 	}
 
 	file, err := os.Open(resolved)
@@ -110,4 +110,23 @@ func enrollmentCredentialPayload(raw []byte) ([]byte, error) {
 		return nil, errors.New("managed enrollment credential file must contain exactly one credential")
 	}
 	return raw, nil
+}
+
+func validateEnrollmentCredentialParents(directory string) error {
+	for current := filepath.Clean(directory); ; current = filepath.Dir(current) {
+		info, err := os.Stat(current)
+		if err != nil {
+			return fmt.Errorf("inspect managed enrollment credential parent: %w", err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("managed enrollment credential parent must be a directory")
+		}
+		if info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0 {
+			return fmt.Errorf("managed enrollment credential parent must not be writable by group or other users")
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return nil
+		}
+	}
 }
