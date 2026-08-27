@@ -65,6 +65,7 @@ type ReconcileAction struct {
 	CapacityID             string
 	Runtime                materialize.Provider
 	Launcher               runner.Mode
+	SlotProfileID          string
 	ExpectedObservedDigest string
 	ExpectedObservedPhase  ObservedPhase
 	DesiredDigest          string
@@ -208,6 +209,7 @@ func newAction(local Slot, kind ActionKind, reason ActionReason, observed Observ
 		CapacityID:             local.CapacityID,
 		Runtime:                local.Runtime,
 		Launcher:               local.Launcher,
+		SlotProfileID:          local.SlotProfileID,
 		ExpectedObservedDigest: observed.DesiredDigest,
 		ExpectedObservedPhase:  observed.Phase,
 		DesiredDigest:          desiredDigest,

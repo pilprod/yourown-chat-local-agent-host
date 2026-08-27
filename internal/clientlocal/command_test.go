@@ -52,13 +52,14 @@ func TestManagedDoctorValidatesPlanWithoutClaimingRuntimeReadiness(t *testing.T)
 	directory := t.TempDir()
 	plannedRoot := filepath.Join(directory, "advertised-but-not-created")
 	config := managed.Config{
-		Version: managed.ConfigVersionV2,
+		Version: managed.ConfigVersionV3,
 		Capacities: []managed.Capacity{{
-			ID:       "codex",
-			Runtime:  materialize.ProviderCodex,
-			Launcher: runner.ModeNative,
-			Slots:    3,
-			Root:     plannedRoot,
+			ID:            "codex",
+			Runtime:       materialize.ProviderCodex,
+			Launcher:      runner.ModeNative,
+			SlotProfileID: "codex-native",
+			Slots:         3,
+			Root:          plannedRoot,
 		}},
 	}
 	configPath := filepath.Join(directory, "managed.json")

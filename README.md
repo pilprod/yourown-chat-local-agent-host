@@ -66,9 +66,11 @@ unchanged. `client-local managed` currently exposes only a read-only `doctor`;
 it does not pretend that Substrate external-Worker enrollment or lifecycle is
 available. Its single-registration plan fails closed above 256 advertised slots;
 larger plans require explicit registration sharding rather than truncation. Its
-v2 owner config advertises only runtime capacity, launcher policy, slot count,
-and isolated roots; it cannot select runner profiles or cluster-owned agent
-desired state, and v1 is rejected rather than reinterpreted. See
+v3 owner config advertises runtime capacity, launcher policy, slot count,
+isolated roots, and an explicit reference to a server-issued Substrate slot
+profile. It cannot define that profile, select runner profiles, or carry
+cluster-owned agent desired state; v2 and earlier are rejected rather than
+reinterpreted. See
 [docs/client-local.md](docs/client-local.md) for the strict owner-config format
 and validation boundary. Managed doctor also requires a separate owner-trusted
 ClusterProfile v1. It accepts only a strict HTTPS broker endpoint and either

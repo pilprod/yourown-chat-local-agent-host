@@ -14,10 +14,10 @@ func TestBuildPlanExpandsAdvertisedSlotsDeterministicallyWithoutMaterializing(t 
 	directory := t.TempDir()
 	root := filepath.Join(directory, "not-created-managed-root")
 	config := Config{
-		Version: ConfigVersionV2,
+		Version: ConfigVersionV3,
 		Capacities: []Capacity{
-			{ID: "claude", Runtime: materialize.ProviderClaude, Launcher: runner.ModeDocker, Slots: 1, Root: root},
-			{ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, Slots: 2, Root: root},
+			{ID: "claude", Runtime: materialize.ProviderClaude, Launcher: runner.ModeDocker, SlotProfileID: "claude-container", Slots: 1, Root: root},
+			{ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, SlotProfileID: "codex-native", Slots: 2, Root: root},
 		},
 	}
 
@@ -50,6 +50,9 @@ func TestBuildPlanExpandsAdvertisedSlotsDeterministicallyWithoutMaterializing(t 
 	if first.Slots[0].Runtime != materialize.ProviderClaude || first.Slots[0].Launcher != runner.ModeDocker {
 		t.Fatalf("claude offered capacity = %#v", first.Slots[0])
 	}
+	if first.Slots[0].SlotProfileID != "claude-container" || first.Slots[1].SlotProfileID != "codex-native" {
+		t.Fatalf("server-issued slot profile bindings = %q and %q", first.Slots[0].SlotProfileID, first.Slots[1].SlotProfileID)
+	}
 	if first.Slots[1].Runtime != materialize.ProviderCodex || first.Slots[1].Launcher != runner.ModeNative {
 		t.Fatalf("codex offered capacity = %#v", first.Slots[1])
 	}
@@ -77,9 +80,9 @@ func TestSlotPlanDoesNotCarryClusterDesiredState(t *testing.T) {
 func TestBuildPlanKeepsExistingSlotsStableWhenCapacityGrows(t *testing.T) {
 	directory := t.TempDir()
 	config := Config{
-		Version: ConfigVersionV2,
+		Version: ConfigVersionV3,
 		Capacities: []Capacity{{
-			ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, Slots: 2,
+			ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, SlotProfileID: "codex-native", Slots: 2,
 			Root: filepath.Join(directory, "managed"),
 		}},
 	}
@@ -104,10 +107,10 @@ func TestBuildPlanExpandsSingleRegistrationBoundaryAcrossLaunchers(t *testing.T)
 	directory := t.TempDir()
 	root := filepath.Join(directory, "single-registration-plan")
 	config := Config{
-		Version: ConfigVersionV2,
+		Version: ConfigVersionV3,
 		Capacities: []Capacity{
-			{ID: "claude", Runtime: materialize.ProviderClaude, Launcher: runner.ModeDocker, Slots: 128, Root: root},
-			{ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, Slots: 128, Root: root},
+			{ID: "claude", Runtime: materialize.ProviderClaude, Launcher: runner.ModeDocker, SlotProfileID: "claude-container", Slots: 128, Root: root},
+			{ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, SlotProfileID: "codex-native", Slots: 128, Root: root},
 		},
 	}
 
@@ -145,10 +148,10 @@ func TestBuildPlanRejectsRegistrationShardingWithoutTouchingRoots(t *testing.T) 
 	directory := t.TempDir()
 	root := filepath.Join(directory, "must-not-be-created")
 	config := Config{
-		Version: ConfigVersionV2,
+		Version: ConfigVersionV3,
 		Capacities: []Capacity{
-			{ID: "claude", Runtime: materialize.ProviderClaude, Launcher: runner.ModeDocker, Slots: 128, Root: root},
-			{ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, Slots: 129, Root: root},
+			{ID: "claude", Runtime: materialize.ProviderClaude, Launcher: runner.ModeDocker, SlotProfileID: "claude-container", Slots: 128, Root: root},
+			{ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, SlotProfileID: "codex-native", Slots: 129, Root: root},
 		},
 	}
 

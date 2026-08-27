@@ -49,16 +49,17 @@ client-local managed doctor \
 The capacity config is a trusted node-local owner document, not a kagent or Substrate
 wire type. It advertises capacity and local launcher policy only; it is not an
 agent desired-state document. It must be a normalized absolute, non-symlink,
-owner-only regular file. Its exact v2 shape is:
+owner-only regular file. Its exact v3 shape is:
 
 ```json
 {
-  "version": "v2",
+  "version": "v3",
   "capacities": [
     {
       "id": "codex-native",
       "runtime": "codex",
       "launcher": "native",
+      "slotProfileId": "codex-hardened",
       "slots": 2,
       "root": "/absolute/private/path/managed-codex"
     }
@@ -73,6 +74,15 @@ capability, not a locally selected agent. Accepted launchers are `native` and
 deterministic read-only plan whose slot IDs are `<id>-0000`, `<id>-0001`, and
 so on. Planned slot and workspace paths are isolated below `<root>/slots` and
 `<root>/workspaces`.
+
+`slotProfileId` is an explicit reference to an opaque profile issued by the
+Substrate registration. It lets the local owner map one runtime/launcher
+capacity to granted scheduling authority, but cannot define or extend the
+profile's sandbox class, labels, CPU, memory, or slot bound. Before Connect,
+the managed domain binds every planned slot to the fresh server policy,
+rejects unknown profiles and aggregate use above each profile's `maxSlots`,
+and produces only `slot_id`, `profile_id`, and the policy digest. There is no
+client field from which sandbox, labels, or capacity can be forged.
 
 The single-registration MVP accepts at most 256 advertised slots across the
 sum of all capacity `slots`, matching the maximum slot declaration in one
@@ -89,7 +99,8 @@ commands, arguments, enrollment tokens, or provider OAuth state. Provider
 authentication stays in private per-slot homes and remains owned by the user
 and provider CLI. Cluster-owned execution desired state must arrive later over
 the authenticated Substrate assignment channel; it is never inferred from this
-owner document. The old v1 shape is rejected rather than reinterpreted.
+owner document. The old v2 and earlier shapes are rejected rather than
+reinterpreted.
 
 ## Managed runtime domain contract
 

@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	ConfigVersionV2  = "v2"
+	ConfigVersionV3  = "v3"
 	maxConfigBytes   = 1 << 20
 	maxJSONDepth     = 32
 	maxCapacities    = 128
@@ -32,9 +32,13 @@ const (
 	// sharding rather than silently truncating the declaration.
 	maxSingleRegistrationSlots = 256
 	maxCapacityIDLen           = 58
+	maxSlotProfileIDBytes      = 253
 )
 
-var capacityIDPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,56}[a-z0-9])?$`)
+var (
+	capacityIDPattern    = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,56}[a-z0-9])?$`)
+	slotProfileIDPattern = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9._~-]{0,251}[A-Za-z0-9])?$`)
+)
 
 // Config is an owner-controlled, node-local capacity declaration. Every JSON
 // field is required. The absence of connection and command fields is a
@@ -49,11 +53,12 @@ type Config struct {
 // cluster-owned agent desired state. Root is a plan root only: doctor does not
 // create or inspect it.
 type Capacity struct {
-	ID       string               `json:"id"`
-	Runtime  materialize.Provider `json:"runtime"`
-	Launcher runner.Mode          `json:"launcher"`
-	Slots    int                  `json:"slots"`
-	Root     string               `json:"root"`
+	ID            string               `json:"id"`
+	Runtime       materialize.Provider `json:"runtime"`
+	Launcher      runner.Mode          `json:"launcher"`
+	SlotProfileID string               `json:"slotProfileId"`
+	Slots         int                  `json:"slots"`
+	Root          string               `json:"root"`
 }
 
 // LoadConfig reads one explicitly selected owner-only local configuration.
@@ -90,15 +95,15 @@ func DecodeConfig(raw []byte) (Config, error) {
 		return Config{}, fmt.Errorf("managed owner config %w", err)
 	}
 	var version string
-	if err := json.Unmarshal(top["version"], &version); err != nil || version != ConfigVersionV2 {
-		return Config{}, fmt.Errorf("managed owner config version must be %q; earlier versions are not reinterpreted", ConfigVersionV2)
+	if err := json.Unmarshal(top["version"], &version); err != nil || version != ConfigVersionV3 {
+		return Config{}, fmt.Errorf("managed owner config version must be %q; earlier versions are not reinterpreted", ConfigVersionV3)
 	}
 	var capacities []map[string]json.RawMessage
 	if err := json.Unmarshal(top["capacities"], &capacities); err != nil {
 		return Config{}, fmt.Errorf("managed owner config capacities must be an array of objects")
 	}
 	for _, capacity := range capacities {
-		if err := requireExactKeys(capacity, "id", "runtime", "launcher", "slots", "root"); err != nil {
+		if err := requireExactKeys(capacity, "id", "runtime", "launcher", "slotProfileId", "slots", "root"); err != nil {
 			return Config{}, fmt.Errorf("managed owner capacity %w", err)
 		}
 	}
@@ -119,8 +124,8 @@ func DecodeConfig(raw []byte) (Config, error) {
 }
 
 func validateConfig(config Config) error {
-	if config.Version != ConfigVersionV2 {
-		return fmt.Errorf("managed owner config version must be %q; earlier versions are not reinterpreted", ConfigVersionV2)
+	if config.Version != ConfigVersionV3 {
+		return fmt.Errorf("managed owner config version must be %q; earlier versions are not reinterpreted", ConfigVersionV3)
 	}
 	if config.Capacities == nil || len(config.Capacities) == 0 {
 		return fmt.Errorf("managed owner config must contain at least one capacity")
@@ -144,6 +149,9 @@ func validateConfig(config Config) error {
 		}
 		if capacity.Launcher != runner.ModeNative && capacity.Launcher != runner.ModeDocker {
 			return fmt.Errorf("managed owner capacity %q launcher must be %q or %q", capacity.ID, runner.ModeNative, runner.ModeDocker)
+		}
+		if len(capacity.SlotProfileID) > maxSlotProfileIDBytes || !slotProfileIDPattern.MatchString(capacity.SlotProfileID) {
+			return fmt.Errorf("managed owner capacity %q slot profile ID must satisfy the external-provider identity grammar and contain at most %d bytes", capacity.ID, maxSlotProfileIDBytes)
 		}
 		if capacity.Slots < 1 || capacity.Slots > maxCapacitySlots {
 			return fmt.Errorf("managed owner capacity %q advertised slots must be between 1 and %d", capacity.ID, maxCapacitySlots)

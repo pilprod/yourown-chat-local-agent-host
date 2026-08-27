@@ -16,15 +16,18 @@ type Plan struct {
 }
 
 // Slot contains one advertised local execution slot and its private paths for
-// a future launcher adapter. It deliberately carries no agent desired state,
-// profile identity, instructions, skills, MCP configuration, or executable
-// selection. Planning does not create or verify either directory.
+// a future launcher adapter. It deliberately carries no agent desired-state
+// profile, instructions, skills, MCP configuration, or executable selection.
+// SlotProfileID is a reference to server-issued scheduling
+// authority, not an agent/runtime profile selected by the cluster. Planning
+// does not create or verify either directory.
 type Slot struct {
 	ID                 string
 	CapacityID         string
 	Ordinal            int
 	Runtime            materialize.Provider
 	Launcher           runner.Mode
+	SlotProfileID      string
 	SlotDirectory      string
 	WorkspaceDirectory string
 }
@@ -47,6 +50,7 @@ func BuildPlan(config Config) (Plan, error) {
 				Ordinal:            ordinal,
 				Runtime:            capacity.Runtime,
 				Launcher:           capacity.Launcher,
+				SlotProfileID:      capacity.SlotProfileID,
 				SlotDirectory:      filepath.Join(capacity.Root, "slots", slotID),
 				WorkspaceDirectory: filepath.Join(capacity.Root, "workspaces", slotID),
 			})

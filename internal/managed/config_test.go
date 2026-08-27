@@ -19,7 +19,7 @@ func TestDecodeConfigAcceptsCanonicalOwnerCapacity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeConfig() error = %v", err)
 	}
-	if decoded.Version != ConfigVersionV2 || len(decoded.Capacities) != 1 {
+	if decoded.Version != ConfigVersionV3 || len(decoded.Capacities) != 1 {
 		t.Fatalf("decoded config = %#v", decoded)
 	}
 }
@@ -32,17 +32,21 @@ func TestDecodeConfigRejectsForbiddenAndMalformedFields(t *testing.T) {
 		raw  string
 		want string
 	}{
-		{name: "duplicate key", raw: strings.Replace(base, `"version":"v2"`, `"version":"v2","version":"v2"`, 1), want: "duplicate JSON object key"},
+		{name: "duplicate key", raw: strings.Replace(base, `"version":"v3"`, `"version":"v3","version":"v3"`, 1), want: "duplicate JSON object key"},
 		{name: "credentials", raw: addCapacityField(base, `"credentials":{"token":"secret"}`), want: "exactly the documented fields"},
 		{name: "environment", raw: addCapacityField(base, `"env":{"OPENAI_API_KEY":"secret"}`), want: "exactly the documented fields"},
 		{name: "MCP", raw: addCapacityField(base, `"mcpServers":[{"url":"https://mcp.example"}]`), want: "exactly the documented fields"},
 		{name: "runner profile", raw: addCapacityField(base, `"runnerProfile":"/tmp/profile.json"`), want: "exactly the documented fields"},
+		{name: "sandbox class", raw: addCapacityField(base, `"sandboxClass":"client-forged"`), want: "exactly the documented fields"},
+		{name: "scheduling labels", raw: addCapacityField(base, `"labels":{"privileged":"true"}`), want: "exactly the documented fields"},
+		{name: "compute capacity", raw: addCapacityField(base, `"cpuMilli":64000`), want: "exactly the documented fields"},
 		{name: "instruction", raw: addCapacityField(base, `"instruction":"locally selected"`), want: "exactly the documented fields"},
 		{name: "skills", raw: addCapacityField(base, `"skills":["local-owner-selected"]`), want: "exactly the documented fields"},
 		{name: "endpoint", raw: addCapacityField(base, `"endpoint":"https://cluster.example"`), want: "exactly the documented fields"},
 		{name: "command", raw: addCapacityField(base, `"command":"sh"`), want: "exactly the documented fields"},
 		{name: "arguments", raw: addCapacityField(base, `"args":["-c","id"]`), want: "exactly the documented fields"},
 		{name: "top-level enrollment", raw: strings.Replace(base, `"capacities":`, `"enrollment":{"token":"secret"},"capacities":`, 1), want: "exactly the documented fields"},
+		{name: "missing slot profile", raw: strings.Replace(base, `,"slotProfileId":"`+configured.Capacities[0].SlotProfileID+`"`, "", 1), want: "exactly the documented fields"},
 		{name: "missing root", raw: strings.Replace(base, `,"root":"`+configured.Capacities[0].Root+`"`, "", 1), want: "exactly the documented fields"},
 		{name: "unpaired surrogate", raw: strings.Replace(base, `"id":"codex"`, `"id":"\ud800"`, 1), want: "high surrogate"},
 		{name: "multiple documents", raw: base + `{}`, want: "multiple JSON values"},
@@ -58,23 +62,22 @@ func TestDecodeConfigRejectsForbiddenAndMalformedFields(t *testing.T) {
 	}
 }
 
-func TestDecodeConfigRejectsV1WithoutReinterpretingDesiredState(t *testing.T) {
+func TestDecodeConfigRejectsV2WithoutReinterpretingCapacityAuthority(t *testing.T) {
 	raw := []byte(`{
-		"version":"v1",
+		"version":"v2",
 		"capacities":[{
 			"id":"codex",
 			"runtime":"codex",
 			"launcher":"native",
-			"replicas":2,
-			"runnerProfile":"/private/profile.json",
+			"slots":2,
 			"root":"/private/managed"
 		}]
 	}`)
 
 	_, err := DecodeConfig(raw)
-	want := `managed owner config version must be "v2"; earlier versions are not reinterpreted`
+	want := `managed owner config version must be "v3"; earlier versions are not reinterpreted`
 	if err == nil || err.Error() != want {
-		t.Fatalf("DecodeConfig(v1) error = %q, want %q", err, want)
+		t.Fatalf("DecodeConfig(v2) error = %q, want %q", err, want)
 	}
 }
 
@@ -84,11 +87,16 @@ func TestDecodeConfigRejectsNonCanonicalCapacityPolicy(t *testing.T) {
 		mutate func(*Config)
 		want   string
 	}{
-		{name: "unknown version", mutate: func(config *Config) { config.Version = "v3" }, want: "version must be"},
+		{name: "unknown version", mutate: func(config *Config) { config.Version = "v4" }, want: "version must be"},
 		{name: "no capacities", mutate: func(config *Config) { config.Capacities = []Capacity{} }, want: "at least one capacity"},
 		{name: "invalid ID", mutate: func(config *Config) { config.Capacities[0].ID = "Codex" }, want: "lowercase DNS label"},
 		{name: "unsupported runtime", mutate: func(config *Config) { config.Capacities[0].Runtime = "shell" }, want: "runtime must be"},
 		{name: "unsupported launcher", mutate: func(config *Config) { config.Capacities[0].Launcher = "remote" }, want: "launcher must be"},
+		{name: "empty slot profile", mutate: func(config *Config) { config.Capacities[0].SlotProfileID = "" }, want: "slot profile ID"},
+		{name: "invalid slot profile", mutate: func(config *Config) { config.Capacities[0].SlotProfileID = "-operator-profile" }, want: "slot profile ID"},
+		{name: "oversized slot profile", mutate: func(config *Config) {
+			config.Capacities[0].SlotProfileID = strings.Repeat("a", maxSlotProfileIDBytes+1)
+		}, want: "slot profile ID"},
 		{name: "zero slots", mutate: func(config *Config) { config.Capacities[0].Slots = 0 }, want: "advertised slots must be"},
 		{name: "too many slots", mutate: func(config *Config) { config.Capacities[0].Slots = maxCapacitySlots + 1 }, want: "advertised slots must be"},
 		{name: "non-normalized root", mutate: func(config *Config) { config.Capacities[0].Root += "/../managed" }, want: "root must be an absolute normalized path"},
@@ -193,13 +201,14 @@ func testConfig(t *testing.T) Config {
 	t.Helper()
 	base := t.TempDir()
 	return Config{
-		Version: ConfigVersionV2,
+		Version: ConfigVersionV3,
 		Capacities: []Capacity{{
-			ID:       "codex",
-			Runtime:  materialize.ProviderCodex,
-			Launcher: runner.ModeNative,
-			Slots:    2,
-			Root:     filepath.Join(base, "managed"),
+			ID:            "codex",
+			Runtime:       materialize.ProviderCodex,
+			Launcher:      runner.ModeNative,
+			SlotProfileID: "codex-hardened",
+			Slots:         2,
+			Root:          filepath.Join(base, "managed"),
 		}},
 	}
 }

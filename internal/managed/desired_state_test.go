@@ -64,18 +64,18 @@ func TestDesiredStateCannotOverrideOwnerRuntimeBoundary(t *testing.T) {
 		t.Fatalf("actions = %#v", plan.Actions)
 	}
 	action := plan.Actions[0]
-	if action.Runtime != materialize.ProviderCodex || action.Launcher != runner.ModeNative {
-		t.Fatalf("runtime/launcher = %q/%q, want owner codex/native", action.Runtime, action.Launcher)
+	if action.Runtime != materialize.ProviderCodex || action.Launcher != runner.ModeNative || action.SlotProfileID != "codex-native" {
+		t.Fatalf("runtime/launcher/slot-profile = %q/%q/%q, want owner codex/native/codex-native", action.Runtime, action.Launcher, action.SlotProfileID)
 	}
 }
 
 func TestReconcileDerivesDockerClaudeLauncherFromOwnerCapacity(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "managed-private-root")
 	owner := Config{
-		Version: ConfigVersionV2,
+		Version: ConfigVersionV3,
 		Capacities: []Capacity{{
 			ID: "claude", Runtime: materialize.ProviderClaude, Launcher: runner.ModeDocker,
-			Slots: 1, Root: root,
+			SlotProfileID: "claude-container", Slots: 1, Root: root,
 		}},
 	}
 	desired := desiredTestState(1)
@@ -89,7 +89,7 @@ func TestReconcileDerivesDockerClaudeLauncherFromOwnerCapacity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildReconcilePlan() error = %v", err)
 	}
-	if len(plan.Actions) != 1 || plan.Actions[0].Runtime != materialize.ProviderClaude || plan.Actions[0].Launcher != runner.ModeDocker {
+	if len(plan.Actions) != 1 || plan.Actions[0].Runtime != materialize.ProviderClaude || plan.Actions[0].Launcher != runner.ModeDocker || plan.Actions[0].SlotProfileID != "claude-container" {
 		t.Fatalf("actions = %#v, want owner-selected claude/docker", plan.Actions)
 	}
 }
@@ -213,10 +213,10 @@ func TestDesiredDiagnosticsRedactClusterContents(t *testing.T) {
 func desiredTestOwner(t *testing.T, slots int) Config {
 	t.Helper()
 	return Config{
-		Version: ConfigVersionV2,
+		Version: ConfigVersionV3,
 		Capacities: []Capacity{{
 			ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative,
-			Slots: slots, Root: filepath.Join(t.TempDir(), "managed-private-root"),
+			SlotProfileID: "codex-native", Slots: slots, Root: filepath.Join(t.TempDir(), "managed-private-root"),
 		}},
 	}
 }
