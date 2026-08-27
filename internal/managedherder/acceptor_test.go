@@ -27,7 +27,8 @@ func (controller *blockingStartController) Start(context.Context, Activation) er
 	return nil
 }
 
-func (*blockingStartController) Stop(context.Context, Activation) error { return nil }
+func (*blockingStartController) Stop(context.Context, Activation) error        { return nil }
+func (*blockingStartController) RecoverStop(context.Context, Activation) error { return nil }
 
 func TestExecutionAcceptorServesRunAndTerminatesOnChannelContext(t *testing.T) {
 	controller := &recordingController{}
@@ -55,10 +56,7 @@ func TestExecutionAcceptorServesRunAndTerminatesOnChannelContext(t *testing.T) {
 	if _, err := client.Run(t.Context(), request); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.Terminate(t.Context(), &ateletpb.TerminateRequest{
-		TargetAteomUid: request.GetTargetAteomUid(), Atespace: request.GetAtespace(), ActorName: request.GetActorName(), ActorUid: request.GetActorUid(),
-		ActorTemplateNamespace: request.GetActorTemplateNamespace(), ActorTemplateName: request.GetActorTemplateName(),
-	}); err != nil {
+	if _, err := client.Terminate(t.Context(), terminateFor(request)); err != nil {
 		t.Fatal(err)
 	}
 	_ = connection.Close()
