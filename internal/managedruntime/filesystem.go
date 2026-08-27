@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
 )
 
@@ -51,31 +50,39 @@ func canonicalExistingDirectory(path, label string, ownerOnly bool) (string, err
 }
 
 func validateTrustedExecutable(path string) error {
-	if err := requireNormalizedAbsolute(path, "native managed runtime executable"); err != nil {
+	return validateTrustedExecutablePath(path, "native managed runtime executable")
+}
+
+func validateTrustedProviderExecutable(path string) error {
+	return validateTrustedExecutablePath(path, "native managed provider executable")
+}
+
+func validateTrustedExecutablePath(path, label string) error {
+	if err := requireNormalizedAbsolute(path, label); err != nil {
 		return err
 	}
 	linkInfo, err := os.Lstat(path)
 	if err != nil {
-		return fmt.Errorf("inspect native managed runtime executable: %w", err)
+		return fmt.Errorf("inspect %s: %w", label, err)
 	}
 	if linkInfo.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("native managed runtime executable must not be a symbolic link")
+		return fmt.Errorf("%s must not be a symbolic link", label)
 	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil || filepath.Clean(resolved) != path {
-		return fmt.Errorf("native managed runtime executable must not traverse symbolic links")
+		return fmt.Errorf("%s must not traverse symbolic links", label)
 	}
 	info, err := os.Stat(path)
 	if err != nil {
-		return fmt.Errorf("inspect native managed runtime executable: %w", err)
+		return fmt.Errorf("inspect %s: %w", label, err)
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
-		return fmt.Errorf("native managed runtime executable must be an executable regular file")
+		return fmt.Errorf("%s must be an executable regular file", label)
 	}
 	if !fileOwnedByTrustedUser(info) || info.Mode().Perm()&0o022 != 0 {
-		return fmt.Errorf("native managed runtime executable ownership is unsafe")
+		return fmt.Errorf("%s ownership is unsafe", label)
 	}
-	return validateNonWritableDirectoryParents(filepath.Dir(path), "native managed runtime executable")
+	return validateNonWritableDirectoryParents(filepath.Dir(path), label)
 }
 
 func validateNonWritableDirectoryParents(directory, label string) error {
@@ -113,14 +120,15 @@ func validateSlotFilesystem(config Config) error {
 		if pathContains(slot, workspace) || pathContains(workspace, slot) {
 			return fmt.Errorf("native managed runtime workspace and private slot directory must not overlap")
 		}
-		providerHome := "codex"
-		if config.Runtime == materialize.ProviderClaude {
-			providerHome = "claude"
+		if _, err := canonicalExistingDirectory(filepath.Join(slot, "home"), "native managed runtime home directory", true); err != nil {
+			return err
 		}
-		for _, child := range []string{"home", providerHome} {
-			if _, err := canonicalExistingDirectory(filepath.Join(slot, child), "native managed runtime "+child+" directory", true); err != nil {
-				return err
-			}
+		providerHome, err := canonicalExistingDirectory(config.Native.ProviderHome, "native managed provider home", true)
+		if err != nil {
+			return err
+		}
+		if pathContains(slot, providerHome) || pathContains(providerHome, slot) || pathContains(workspace, providerHome) || pathContains(providerHome, workspace) {
+			return fmt.Errorf("native managed provider home, workspace, and private slot directory must not overlap")
 		}
 	}
 	return nil

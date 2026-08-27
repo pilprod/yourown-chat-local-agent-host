@@ -333,11 +333,17 @@ func TestNativeControllerJoinsExactStartAndStopsProcessGroup(t *testing.T) {
 		if !readinessTokenPattern.MatchString(environment[readinessEnvName]) {
 			t.Fatal("native command did not receive a valid readiness nonce")
 		}
-		if environment["CODEX_HOME"] != filepath.Join(config.SlotDirectory, "codex") {
+		if environment["CODEX_HOME"] != config.Native.ProviderHome {
 			t.Fatal("Codex child did not receive its exact private provider home")
+		}
+		if environment["CODEX_BIN"] != config.Native.ProviderExecutable {
+			t.Fatal("Codex child did not receive its exact owner-approved executable")
 		}
 		if _, exposed := environment["CLAUDE_CONFIG_DIR"]; exposed {
 			t.Fatal("Codex child received the unrelated Claude authentication home")
+		}
+		if _, exposed := environment["CLAUDE_BIN"]; exposed {
+			t.Fatal("Codex child received the unrelated Claude executable")
 		}
 		for name := range environment {
 			if strings.HasPrefix(name, "AGENT_HOST_") || strings.HasPrefix(name, "BRIDGE_") {
@@ -523,12 +529,76 @@ func TestNativeRejectsWritableFilesystemBoundary(t *testing.T) {
 	}
 }
 
+func TestNativeRequiresOwnerPinnedProviderPolicy(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{name: "provider executable", mutate: func(config *Config) { config.Native.ProviderExecutable = "" }},
+		{name: "provider home", mutate: func(config *Config) { config.Native.ProviderHome = "" }},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			config := nativeConfigForTest(t)
+			test.mutate(&config)
+			executor := &fakeExecutor{lookPath: config.Native.Executable}
+			if _, err := NewSlotController(config, executor, &fakeProbe{}); err == nil || !strings.Contains(err.Error(), test.name) {
+				t.Fatalf("NewSlotController() error = %v", err)
+			}
+		})
+	}
+}
+
+func TestNativeRejectsUnsafeProviderFilesystemBeforeProcessStart(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*testing.T, *Config)
+	}{
+		{name: "writable provider home", mutate: func(t *testing.T, config *Config) {
+			if err := os.Chmod(config.Native.ProviderHome, 0o770); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "provider home overlaps workspace", mutate: func(_ *testing.T, config *Config) {
+			config.Native.ProviderHome = config.Workspace
+		}},
+		{name: "writable provider executable", mutate: func(t *testing.T, config *Config) {
+			if err := os.Chmod(config.Native.ProviderExecutable, 0o777); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			config := nativeConfigForTest(t)
+			test.mutate(t, &config)
+			executor := &fakeExecutor{
+				lookPath: config.Native.Executable,
+				start: func(context.Context, runner.Command) (runner.Process, error) {
+					return newFakeProcess(), nil
+				},
+			}
+			controller, err := NewSlotController(config, executor, &fakeProbe{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			activation := captureActivation(t, materialize.ProviderCodex, testActorUID, testImage, validConfigJSON(materialize.ProviderCodex), 0, 0)
+			if err := controller.Start(context.Background(), activation); err == nil || !strings.Contains(err.Error(), "provider") {
+				t.Fatalf("Start() error = %v", err)
+			}
+			if len(executor.startCommands()) != 0 {
+				t.Fatal("unsafe provider policy reached native process start")
+			}
+			if err := controller.Drain(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestNativeClaudeReceivesOnlyClaudeAuthenticationHome(t *testing.T) {
 	config := nativeConfigForTest(t)
 	config.Runtime = materialize.ProviderClaude
-	if err := os.Remove(filepath.Join(config.SlotDirectory, "codex")); err != nil {
-		t.Fatal(err)
-	}
 	process := newFakeProcess()
 	executor := &fakeExecutor{lookPath: config.Native.Executable, start: func(context.Context, runner.Command) (runner.Process, error) {
 		return process, nil
@@ -542,11 +612,17 @@ func TestNativeClaudeReceivesOnlyClaudeAuthenticationHome(t *testing.T) {
 		t.Fatal(err)
 	}
 	environment := environmentMap(t, executor.startCommands()[0].Environment)
-	if environment["CLAUDE_CONFIG_DIR"] != filepath.Join(config.SlotDirectory, "claude") {
+	if environment["CLAUDE_CONFIG_DIR"] != config.Native.ProviderHome {
 		t.Fatal("Claude child did not receive its exact private provider home")
+	}
+	if environment["CLAUDE_BIN"] != config.Native.ProviderExecutable {
+		t.Fatal("Claude child did not receive its exact owner-approved executable")
 	}
 	if _, exposed := environment["CODEX_HOME"]; exposed {
 		t.Fatal("Claude child received the unrelated Codex authentication home")
+	}
+	if _, exposed := environment["CODEX_BIN"]; exposed {
+		t.Fatal("Claude child received the unrelated Codex executable")
 	}
 	if err := controller.Stop(context.Background(), activation); err != nil {
 		t.Fatal(err)
@@ -785,11 +861,20 @@ func nativeConfigForTest(t *testing.T) Config {
 	if err := os.WriteFile(executable, []byte("fake executable"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	providerExecutable := filepath.Join(filepath.Dir(slot), "codex-cli")
+	if err := os.WriteFile(providerExecutable, []byte("fake provider executable"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	providerHome := filepath.Join(filepath.Dir(slot), "provider-auth")
+	if err := os.Mkdir(providerHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	return Config{
 		SlotID: testSlotID, Generation: 7, Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative,
 		SlotDirectory: slot, Workspace: workspace,
 		Native: NativeConfig{
-			Image: testImage, Executable: executable, Arguments: []string{"managed-runtime", "serve", "--listen", "127.0.0.1:18081"},
+			Image: testImage, Executable: executable, ProviderExecutable: providerExecutable, ProviderHome: providerHome,
+			Arguments:    []string{"managed-runtime", "serve", "--listen", "127.0.0.1:18081"},
 			ReadinessURL: "http://127.0.0.1:18081/readyz", StopTimeout: time.Second,
 		},
 	}

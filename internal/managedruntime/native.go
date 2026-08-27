@@ -62,6 +62,9 @@ func (launcher *nativeLauncher) Start(ctx context.Context, activation managedher
 	if err := validateTrustedExecutable(executable); err != nil {
 		return nil, err
 	}
+	if err := validateTrustedProviderExecutable(launcher.config.Native.ProviderExecutable); err != nil {
+		return nil, err
+	}
 	command := runner.Command{
 		Path:        executable,
 		Arguments:   slices.Clone(launcher.config.Native.Arguments),
@@ -126,9 +129,15 @@ func nativeEnvironment(config Config, activation managedherder.Activation, readi
 		"YOUROWN_CHAT_READINESS_TOKEN="+readinessToken,
 	)
 	if config.Runtime == materialize.ProviderCodex {
-		environment = append(environment, "CODEX_HOME="+filepath.Join(config.SlotDirectory, "codex"))
+		environment = append(environment,
+			"CODEX_HOME="+config.Native.ProviderHome,
+			"CODEX_BIN="+config.Native.ProviderExecutable,
+		)
 	} else {
-		environment = append(environment, "CLAUDE_CONFIG_DIR="+filepath.Join(config.SlotDirectory, "claude"))
+		environment = append(environment,
+			"CLAUDE_CONFIG_DIR="+config.Native.ProviderHome,
+			"CLAUDE_BIN="+config.Native.ProviderExecutable,
+		)
 	}
 	return environment
 }

@@ -71,11 +71,13 @@ type Config struct {
 // approved runtime executable. Arguments and the readiness endpoint are local
 // owner policy and cannot be supplied by WorkloadSpec.
 type NativeConfig struct {
-	Image        string
-	Executable   string
-	Arguments    []string
-	ReadinessURL string
-	StopTimeout  time.Duration
+	Image              string
+	Executable         string
+	ProviderExecutable string
+	ProviderHome       string
+	Arguments          []string
+	ReadinessURL       string
+	StopTimeout        time.Duration
 }
 
 // DockerConfig maps exactly one digest-pinned owner-approved image and permits
@@ -543,6 +545,12 @@ func canonicalConfig(config Config) (Config, error) {
 		if err := requireNormalizedAbsolute(config.Native.Executable, "native managed runtime executable"); err != nil {
 			return Config{}, err
 		}
+		if err := requireNormalizedAbsolute(config.Native.ProviderExecutable, "native managed provider executable"); err != nil {
+			return Config{}, err
+		}
+		if err := requireNormalizedAbsolute(config.Native.ProviderHome, "native managed provider home"); err != nil {
+			return Config{}, err
+		}
 		if err := validateFixedArguments(config.Native.Arguments); err != nil {
 			return Config{}, err
 		}
@@ -583,7 +591,8 @@ func canonicalConfig(config Config) (Config, error) {
 }
 
 func emptyNativeConfig(config NativeConfig) bool {
-	return config.Image == "" && config.Executable == "" && config.Arguments == nil && config.ReadinessURL == "" && config.StopTimeout == 0
+	return config.Image == "" && config.Executable == "" && config.ProviderExecutable == "" && config.ProviderHome == "" &&
+		config.Arguments == nil && config.ReadinessURL == "" && config.StopTimeout == 0
 }
 
 func canonicalStopTimeout(value time.Duration) (time.Duration, error) {
