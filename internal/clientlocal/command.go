@@ -1,7 +1,6 @@
 // Package clientlocal implements the authority boundary for the client-local
-// CLI. BYD delegates to the existing local A2A runner behavior; managed exposes
-// only an honest, read-only doctor until a public Substrate external-Worker
-// protocol exists.
+// CLI. BYD delegates to the existing local A2A runner behavior; managed owns a
+// durable Substrate external-provider registration and declarative slots.
 package clientlocal
 
 import (
@@ -18,18 +17,21 @@ import (
 // ErrUsage marks command-line usage failures.
 var ErrUsage = bydctl.ErrUsage
 
-// Dependencies separates BYD process effects from managed read-only planning.
+// Dependencies separates BYD process effects from managed planning and
+// enrollment effects.
 type Dependencies struct {
-	BYD                bydctl.Dependencies
-	Stdout             io.Writer
-	Stderr             io.Writer
-	LoadManagedConfig  func(string) (managed.Config, error)
-	LoadClusterProfile func(string) (managed.ClusterProfile, error)
-	BuildManagedPlan   func(managed.Config) (managed.Plan, error)
+	BYD                      bydctl.Dependencies
+	Stdout                   io.Writer
+	Stderr                   io.Writer
+	LoadManagedConfig        func(string) (managed.Config, error)
+	LoadClusterProfile       func(string) (managed.ClusterProfile, error)
+	BuildManagedPlan         func(managed.Config) (managed.Plan, error)
+	LoadEnrollmentCredential func(string) (*managed.EphemeralCredential, error)
+	EnrollManaged            func(context.Context, managed.ClusterProfile, string, *managed.EphemeralCredential) error
 }
 
-// Execute dispatches one authority mode. It intentionally has no managed run,
-// enroll, connect, or lifecycle command.
+// Execute dispatches one authority mode. Managed enrollment is explicit and
+// separate from the long-lived Connect/lifecycle command.
 func Execute(ctx context.Context, arguments []string, deps Dependencies) error {
 	if deps.Stdout == nil || deps.Stderr == nil {
 		return fmt.Errorf("client-local output dependencies are incomplete")
@@ -61,6 +63,8 @@ func executeManaged(ctx context.Context, arguments []string, deps Dependencies) 
 	switch arguments[0] {
 	case "doctor":
 		return managedDoctor(ctx, arguments[1:], deps)
+	case "enroll":
+		return managedEnroll(ctx, arguments[1:], deps)
 	case "help", "-h", "--help":
 		printManagedUsage(deps.Stdout)
 		return nil
@@ -68,6 +72,56 @@ func executeManaged(ctx context.Context, arguments []string, deps Dependencies) 
 		printManagedUsage(deps.Stderr)
 		return fmt.Errorf("%w: unknown managed command %q", ErrUsage, arguments[0])
 	}
+}
+
+func managedEnroll(ctx context.Context, arguments []string, deps Dependencies) error {
+	flags := flag.NewFlagSet("client-local managed enroll", flag.ContinueOnError)
+	flags.SetOutput(deps.Stderr)
+	clusterProfilePath := ""
+	stateRoot := ""
+	enrollmentCredentialPath := ""
+	flags.StringVar(&clusterProfilePath, "cluster-profile", "", "absolute owner-only managed cluster trust profile")
+	flags.StringVar(&stateRoot, "state-root", "", "absolute owner-private managed registration directory")
+	flags.StringVar(&enrollmentCredentialPath, "enrollment-token-file", "", "absolute owner-only single-use enrollment token file")
+	flags.Usage = func() { printManagedEnrollUsage(flags) }
+	if err := flags.Parse(arguments); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return fmt.Errorf("%w: %v", ErrUsage, err)
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("%w: unexpected positional arguments", ErrUsage)
+	}
+	for _, required := range []struct{ name, value string }{
+		{name: "--cluster-profile", value: clusterProfilePath},
+		{name: "--state-root", value: stateRoot},
+		{name: "--enrollment-token-file", value: enrollmentCredentialPath},
+	} {
+		if required.value == "" {
+			return fmt.Errorf("%w: %s is required", ErrUsage, required.name)
+		}
+	}
+	if deps.LoadClusterProfile == nil || deps.LoadEnrollmentCredential == nil || deps.EnrollManaged == nil {
+		return fmt.Errorf("client-local managed enrollment dependencies are incomplete")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	profile, err := deps.LoadClusterProfile(clusterProfilePath)
+	if err != nil {
+		return fmt.Errorf("validate managed cluster profile: %w", err)
+	}
+	credential, err := deps.LoadEnrollmentCredential(enrollmentCredentialPath)
+	if err != nil {
+		return fmt.Errorf("load managed enrollment credential: %w", err)
+	}
+	defer credential.Destroy()
+	if err := deps.EnrollManaged(ctx, profile, stateRoot, credential); err != nil {
+		return fmt.Errorf("enroll managed client: %w", err)
+	}
+	fmt.Fprintf(deps.Stdout, "managed enrollment stored: cluster-profile-id=%s cluster-profile-revision=%s\n", profile.ID(), profile.Revision())
+	return nil
 }
 
 func managedDoctor(ctx context.Context, arguments []string, deps Dependencies) error {
@@ -120,13 +174,21 @@ func printUsage(output io.Writer) {
 	fmt.Fprintln(output, "Usage:")
 	fmt.Fprintln(output, "  client-local byd <doctor|run> [flags]")
 	fmt.Fprintln(output, "  client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>")
+	fmt.Fprintln(output, "  client-local managed enroll --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>")
 }
 
 func printManagedUsage(output io.Writer) {
-	fmt.Fprintln(output, "Usage: client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>")
+	fmt.Fprintln(output, "Usage:")
+	fmt.Fprintln(output, "  client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>")
+	fmt.Fprintln(output, "  client-local managed enroll --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>")
 }
 
 func printManagedDoctorUsage(flags *flag.FlagSet) {
 	fmt.Fprintln(flags.Output(), "Usage: client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>")
+	flags.PrintDefaults()
+}
+
+func printManagedEnrollUsage(flags *flag.FlagSet) {
+	fmt.Fprintln(flags.Output(), "Usage: client-local managed enroll --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>")
 	flags.PrintDefaults()
 }

@@ -22,7 +22,7 @@ type BrokerTransportConfig struct {
 }
 
 // NewBrokerTransportConfig converts an owner-trusted ClusterProfile into the
-// exact authority and TLS identity used by a future gRPC Broker adapter.
+// exact authority and TLS identity used by the gRPC Broker adapter.
 func NewBrokerTransportConfig(profile ClusterProfile) (BrokerTransportConfig, error) {
 	if !validClusterProfileValue(profile) {
 		return BrokerTransportConfig{}, fmt.Errorf("managed cluster profile value is invalid")

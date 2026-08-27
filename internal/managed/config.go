@@ -1,6 +1,6 @@
 // Package managed validates the local-owner boundary and defines the
-// transport-neutral desired-state/reconcile domain for a future managed
-// external Worker. It deliberately contains no cluster lifecycle protocol,
+// transport-neutral desired-state/reconcile domain for a managed external
+// Worker. It deliberately contains no cluster lifecycle protocol,
 // enrollment transport, credentials, endpoints, commands, or WorkloadSpec
 // wire-shadow types.
 package managed

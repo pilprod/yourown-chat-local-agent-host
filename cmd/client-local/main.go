@@ -1,5 +1,5 @@
-// client-local separates local-owner BYD authority from the future managed
-// Substrate external-Worker authority boundary.
+// client-local separates local-owner BYD authority from the managed Substrate
+// external-Worker authority boundary.
 package main
 
 import (
@@ -15,6 +15,7 @@ import (
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/clientlocal"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managed"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/substrateclient"
 )
 
 func main() {
@@ -42,10 +43,31 @@ func productionDependencies() clientlocal.Dependencies {
 			PollInterval:     250 * time.Millisecond,
 			StopTimeout:      15 * time.Second,
 		},
-		Stdout:             os.Stdout,
-		Stderr:             os.Stderr,
-		LoadManagedConfig:  managed.LoadConfig,
-		LoadClusterProfile: managed.LoadClusterProfile,
-		BuildManagedPlan:   managed.BuildPlan,
+		Stdout:                   os.Stdout,
+		Stderr:                   os.Stderr,
+		LoadManagedConfig:        managed.LoadConfig,
+		LoadClusterProfile:       managed.LoadClusterProfile,
+		BuildManagedPlan:         managed.BuildPlan,
+		LoadEnrollmentCredential: managed.LoadEnrollmentCredential,
+		EnrollManaged: func(ctx context.Context, profile managed.ClusterProfile, stateRoot string, credential *managed.EphemeralCredential) error {
+			client, err := substrateclient.NewClient(profile)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+			broker, err := substrateclient.NewAuthBroker(client.RPC())
+			if err != nil {
+				return err
+			}
+			registrations, err := managed.NewRegistrationStore(stateRoot)
+			if err != nil {
+				return err
+			}
+			flow, err := managed.NewAuthFlow(broker, registrations, profile.ID(), profile.Revision())
+			if err != nil {
+				return err
+			}
+			return flow.Enroll(ctx, credential)
+		},
 	}
 }

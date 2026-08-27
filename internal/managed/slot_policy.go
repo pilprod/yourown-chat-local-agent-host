@@ -54,8 +54,8 @@ func ValidateSlotCapabilityPolicy(policy SlotCapabilityPolicy) error {
 	return err
 }
 
-// ConnectAdvertisement is the complete non-secret slot claim which a future
-// Substrate transport adapter may encode into ConnectHello. There are no
+// ConnectAdvertisement is the complete non-secret slot claim encoded into a
+// Substrate ConnectHello. There are no
 // client-owned sandbox, label, or capacity fields to spoof.
 type ConnectAdvertisement struct {
 	PolicyDigest string

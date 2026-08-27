@@ -98,8 +98,8 @@ func TestManagedDoctorValidatesPlanWithoutClaimingRuntimeReadiness(t *testing.T)
 	}
 }
 
-func TestManagedSurfaceExposesOnlyDoctor(t *testing.T) {
-	for _, command := range []string{"run", "enroll", "connect", "scale"} {
+func TestManagedSurfaceRejectsUnimplementedCommands(t *testing.T) {
+	for _, command := range []string{"run", "connect", "scale"} {
 		t.Run(command, func(t *testing.T) {
 			stdout := &bytes.Buffer{}
 			stderr := &bytes.Buffer{}
@@ -112,6 +112,63 @@ func TestManagedSurfaceExposesOnlyDoctor(t *testing.T) {
 				t.Fatalf("managed surface advertises a placeholder: %q", combined)
 			}
 		})
+	}
+}
+
+func TestManagedEnrollConsumesExplicitCredentialAndPersistsThroughDependency(t *testing.T) {
+	directory := t.TempDir()
+	clusterProfilePath := filepath.Join(directory, "cluster-profile.json")
+	writeOwnerJSON(t, clusterProfilePath, map[string]any{
+		"version":        "v1",
+		"id":             "cluster-01",
+		"brokerEndpoint": "https://private-broker.example.com",
+		"tls":            map[string]any{"trustMode": "system-roots"},
+	})
+	stateRoot := filepath.Join(directory, "registration")
+	tokenPath := filepath.Join(directory, "enrollment-token")
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
+	deps := testDependencies(directory, stdout, stderr)
+	var receivedProfile managed.ClusterProfile
+	var receivedRoot string
+	var receivedCredential *managed.EphemeralCredential
+	deps.LoadEnrollmentCredential = func(path string) (*managed.EphemeralCredential, error) {
+		if path != tokenPath {
+			t.Fatalf("credential path = %q", path)
+		}
+		credential, err := managed.NewEphemeralCredential([]byte("ZW5yb2xsbWVudF9jcmVkZW50aWFs"))
+		return &credential, err
+	}
+	deps.EnrollManaged = func(_ context.Context, profile managed.ClusterProfile, root string, credential *managed.EphemeralCredential) error {
+		receivedProfile = profile
+		receivedRoot = root
+		receivedCredential = credential
+		if bytes, ok := credential.Bytes(); !ok || string(bytes) != "ZW5yb2xsbWVudF9jcmVkZW50aWFs" {
+			t.Fatal("enrollment dependency received no credential")
+		}
+		return nil
+	}
+
+	err := Execute(context.Background(), []string{
+		"managed", "enroll", "--cluster-profile", clusterProfilePath,
+		"--state-root", stateRoot, "--enrollment-token-file", tokenPath,
+	}, deps)
+	if err != nil {
+		t.Fatalf("Execute() error = %v", err)
+	}
+	if receivedProfile.ID() != "cluster-01" || receivedRoot != stateRoot || receivedCredential == nil {
+		t.Fatalf("enrollment inputs were not forwarded")
+	}
+	if _, ok := receivedCredential.Bytes(); ok {
+		t.Fatal("enrollment credential remained live after command return")
+	}
+	if got := stdout.String(); !strings.HasPrefix(got, "managed enrollment stored: cluster-profile-id=cluster-01 cluster-profile-revision=") {
+		t.Fatalf("stdout = %q", got)
+	}
+	for _, private := range []string{directory, stateRoot, tokenPath, "private-broker.example.com", "ZW5yb2xsbWVudF9jcmVkZW50aWFs"} {
+		if strings.Contains(stdout.String(), private) {
+			t.Fatalf("stdout exposes private enrollment detail %q: %q", private, stdout.String())
+		}
 	}
 }
 
@@ -129,7 +186,7 @@ func TestManagedDoctorRequiresExplicitConfig(t *testing.T) {
 	}
 }
 
-func TestHelpDescribesAuthorityModesWithoutManagedLifecycle(t *testing.T) {
+func TestHelpDescribesAuthorityModesAndExplicitEnrollment(t *testing.T) {
 	stdout := &bytes.Buffer{}
 	stderr := &bytes.Buffer{}
 	err := Execute(context.Background(), []string{"help"}, testDependencies(t.TempDir(), stdout, stderr))
@@ -138,7 +195,8 @@ func TestHelpDescribesAuthorityModesWithoutManagedLifecycle(t *testing.T) {
 	}
 	want := "Usage:\n" +
 		"  client-local byd <doctor|run> [flags]\n" +
-		"  client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>\n"
+		"  client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>\n" +
+		"  client-local managed enroll --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>\n"
 	if stdout.String() != want {
 		t.Fatalf("stdout = %q, want %q", stdout.String(), want)
 	}
@@ -162,6 +220,12 @@ func testDependencies(workingDirectory string, stdout, stderr *bytes.Buffer) Dep
 		LoadManagedConfig:  managed.LoadConfig,
 		LoadClusterProfile: managed.LoadClusterProfile,
 		BuildManagedPlan:   managed.BuildPlan,
+		LoadEnrollmentCredential: func(string) (*managed.EphemeralCredential, error) {
+			return nil, errors.New("unexpected enrollment credential load")
+		},
+		EnrollManaged: func(context.Context, managed.ClusterProfile, string, *managed.EphemeralCredential) error {
+			return errors.New("unexpected managed enrollment")
+		},
 	}
 }
 

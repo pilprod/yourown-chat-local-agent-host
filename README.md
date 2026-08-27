@@ -62,9 +62,12 @@ go build -o "${PWD}/bin/client-local" ./cmd/client-local
 delegates to the same local-owner A2A runner dispatcher as `agent-hostctl`, but
 uses `--launcher native|docker` so launcher choice is not confused with
 authority. The legacy `agent-hostctl --mode native|docker` contract remains
-unchanged. `client-local managed` currently exposes only a read-only `doctor`;
-it does not pretend that Substrate external-Worker enrollment or lifecycle is
-available. Its single-registration plan fails closed above 256 advertised slots;
+unchanged. `client-local managed` exposes a read-only `doctor` plus explicit,
+single-use `enroll` against the TLS-authenticated Substrate external-provider
+Broker. Its internal Connect/Herder transport is implemented, but no managed
+`run` command is exposed until provider-aware actor ingress and the local
+native/Docker controllers are wired end to end. Its single-registration plan
+fails closed above 256 advertised slots;
 larger plans require explicit registration sharding rather than truncation. Its
 v3 owner config advertises runtime capacity, launcher policy, slot count,
 isolated roots, and an explicit reference to a server-issued Substrate slot

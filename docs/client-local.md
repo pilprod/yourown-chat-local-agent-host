@@ -5,10 +5,10 @@ eventually be launched:
 
 - `client-local byd ...` keeps the current device-owner authority and local A2A
   bridge behavior. It uses the same dispatcher as `agent-hostctl`.
-- `client-local managed ...` reserves cluster authority for a future outbound,
-  enrolled Substrate external Worker. The repository has a transport-neutral
-  local desired-state domain, but does not invent a replacement wire or
-  lifecycle protocol while the public Substrate contract is unavailable.
+- `client-local managed ...` gives lifecycle authority to an enrolled
+  Substrate external Worker. Enrollment and the outbound authenticated
+  provider session use Substrate's provider-neutral public protocol; the
+  cluster still cannot choose local executables, paths, or launcher policy.
 - `native` and `docker` are launcher choices, not authority modes. BYD selects
   them with `--launcher native|docker`; managed capacities declare a
   `launcher` field. The legacy `agent-hostctl --mode native|docker` spelling is
@@ -36,15 +36,32 @@ client-local byd run \
 Runner validation, process behavior, environment allowlisting, and output are
 shared with `agent-hostctl`; only the launcher flag and its label differ.
 
-## Managed doctor surface
+## Managed doctor and enrollment surfaces
 
-The only managed command in this slice is:
+Validate the local capacity and trusted cluster profile without contacting the
+cluster:
 
 ```bash
 client-local managed doctor \
   --config /absolute/private/path/managed.json \
   --cluster-profile /absolute/private/path/cluster.json
 ```
+
+Enroll once with a single-use credential supplied only through an owner-only
+file:
+
+```bash
+client-local managed enroll \
+  --cluster-profile /absolute/private/path/cluster.json \
+  --state-root /absolute/private/path/registration \
+  --enrollment-token-file /absolute/private/path/enrollment-token
+```
+
+Enrollment performs one TLS-authenticated Broker RPC, persists the returned
+registration identity, refresh credential, and exact slot-policy projection
+atomically, and never retries an uncertain single-use exchange. It does not
+delete the input token file; the owner decides when to remove it after checking
+the command outcome.
 
 The capacity config is a trusted node-local owner document, not a kagent or Substrate
 wire type. It advertises capacity and local launcher policy only; it is not an
@@ -97,8 +114,8 @@ contain a `runnerProfile`, instructions, skills, MCP definitions, memory/RAG
 bindings, credentials, environment variables, network endpoints, executable
 commands, arguments, enrollment tokens, or provider OAuth state. Provider
 authentication stays in private per-slot homes and remains owned by the user
-and provider CLI. Cluster-owned execution desired state must arrive later over
-the authenticated Substrate assignment channel; it is never inferred from this
+and provider CLI. Cluster-owned execution desired state arrives only over the
+authenticated Substrate assignment channel; it is never inferred from this
 owner document. The old v2 and earlier shapes are rejected rather than
 reinterpreted.
 
@@ -126,10 +143,11 @@ Reconcile output is deterministic, carries at most one next action per slot,
 and has redacted diagnostics that omit models, revisions, references, tools,
 paths, and desired contents.
 
-This layer performs no transport I/O, persistence, materialization, or process
-operation. The future Substrate adapter must map its authenticated assignment
-into this domain; native and Docker executors will consume the resulting plan
-in later slices. BYD does not call this contract and remains unchanged.
+This domain layer itself performs no transport I/O, materialization, or process
+operation. The Substrate adapter and local Herder are separate packages: they
+authenticate the session, validate the exact slot assignment, and translate a
+cold `Run`/`Terminate` lifecycle into a local controller. BYD does not call
+this contract and remains unchanged.
 
 The cluster profile is a separate owner-trusted connection document. It does
 not change capacity, launcher, or cluster-owned desired state. Its exact v1
@@ -173,8 +191,8 @@ requires server-authenticated TLS 1.2 or newer. `system-roots` delegates only
 to the operating-system root store; `inline-ca` constructs a private root pool
 from the validated bundle. Returned TLS values do not alias the trusted profile,
 and transport formatting/JSON paths redact the endpoint, SNI, and trust
-material. This is connection configuration only: it does not dial, enroll, or
-send credentials by itself.
+material. The connection value itself carries no credential; the Broker
+adapter adds short-lived credentials only as gRPC authorization metadata.
 
 Durable registration state is v3 and atomically binds the cluster profile ID,
 its exact revision, the refresh credential, and the immutable server-issued
@@ -182,6 +200,15 @@ slot-policy projection. State v2 and earlier is rejected rather than migrated;
 changing the trusted endpoint, SNI, CA, or enrollment policy requires an
 explicit re-enrollment/recovery decision. Minted sessions must repeat the exact
 persisted policy or the client destroys the session grant and fails closed.
+
+The internal Connect client sends a sorted protocol-v2 `ConnectHello`, consumes
+one short-lived session grant, and serves broker-opened `EXECUTION_GRPC`
+channels through a bounded, generation-fenced byte transport. The local Herder
+accepts only digest-pinned, command-free Codex/Claude workload specs with the
+two declarative kagent JSON values; snapshot operations are explicitly
+unsupported. `ACTOR_INGRESS` is still rejected until the corresponding
+provider-aware route from kagent is complete, so this slice deliberately does
+not expose a managed long-running CLI command yet.
 
 ## What doctor proves
 
@@ -193,21 +220,20 @@ persisted policy or the client destroys the session grant and fails closed.
 - the single-registration advertised-slot bound is respected;
 - slot expansion and private local slot/workspace paths are deterministic.
 
-It does **not** create the configured root, receive or materialize cluster
+It does **not** create the configured capacity root, receive or materialize cluster
 desired state, select or probe an executable, check Codex/Claude login, start
-native or Docker launchers, enroll a node, contact kagent, or claim
-cluster/runtime readiness. There are intentionally no managed `run`, `enroll`,
-`connect`, or `scale` placeholders in this slice. Those actions must be driven
-by the public provider-neutral Substrate external-Worker lifecycle when that
-protocol is available.
+native or Docker launchers, contact kagent, or claim cluster/runtime readiness.
+There are intentionally no managed `run`, `connect`, or `scale` placeholders
+in this slice. Those actions will be exposed only after the provider-neutral
+Substrate lifecycle and actor-ingress path are wired end to end.
 
 Doctor prints only the cluster profile ID and revision plus capacity and slot
 counts. It never prints the endpoint, SNI, CA bundle, local paths, or
 credentials.
 
-The managed authentication package can safely read a future single-use
+The managed authentication package safely reads a single-use
 enrollment credential from an explicitly selected absolute owner-only file.
 It accepts one canonical credential with an optional terminal LF or CRLF, does
 not accept credentials through argv or environment variables, and never
-deletes the source file implicitly. No CLI enrollment command is exposed until
-the real Substrate broker adapter is available.
+deletes the source file implicitly. `client-local managed enroll` is the only
+CLI path that consumes that value and passes it to the real Substrate Broker.

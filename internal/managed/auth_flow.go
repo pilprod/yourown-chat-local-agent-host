@@ -175,8 +175,8 @@ func (*EnrollmentResult) UnmarshalJSON([]byte) error {
 	return fmt.Errorf("managed enrollment result cannot be JSON decoded")
 }
 
-// SessionGrant owns one short-lived credential accepted by a future Connect
-// implementation. It is never persisted by AuthFlow.
+// SessionGrant owns one short-lived credential accepted by one Connect
+// attempt. It is never persisted by AuthFlow.
 type SessionGrant struct {
 	expiresAt  time.Time
 	credential *EphemeralCredential
