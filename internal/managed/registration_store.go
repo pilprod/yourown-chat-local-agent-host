@@ -21,13 +21,13 @@ import (
 )
 
 const (
-	RegistrationStateVersionV2 = "v2"
+	RegistrationStateVersionV3 = "v3"
 
 	registrationStateFileName = "managed-registration.json"
 	registrationTempPrefix    = ".managed-registration-"
 	registrationTempSuffix    = ".tmp"
 
-	maxRegistrationStateBytes = 16 << 10
+	maxRegistrationStateBytes = 64 << 10
 	maxRegistrationIDBytes    = 253
 	maxRefreshCredentialBytes = 4 << 10
 )
@@ -48,13 +48,16 @@ var ErrRegistrationExists = errors.New("managed registration state already exist
 // Refresh credentials are deliberately kept in an unexported byte slice. Use
 // RefreshCredential to obtain an owned copy and Destroy as soon as the state is
 // no longer needed. Formatting a RegistrationState always redacts the secret.
-// A revoked state retains only the three non-secret binding identifiers.
+// A revoked state retains only the non-secret cluster binding and immutable
+// slot-policy projection. This preserves an auditable authority boundary while
+// removing every credential that could authenticate a future session.
 type RegistrationState struct {
 	RegistrationUID        string
 	ClusterProfileID       string
 	ClusterProfileRevision string
 
 	refreshCredential *opaqueRefreshCredential
+	slotPolicy        *SlotCapabilityPolicy
 }
 
 type opaqueRefreshCredential struct {
@@ -65,18 +68,29 @@ type opaqueRefreshCredential struct {
 // credential must already be the canonical unpadded-base64url bytes returned
 // by the provider protocol. The caller retains ownership of
 // refreshCredential and should clear its own copy when it is no longer needed.
-func NewRegistrationState(registrationUID, clusterProfileID, clusterProfileRevision string, refreshCredential []byte) (RegistrationState, error) {
+func NewRegistrationState(registrationUID, clusterProfileID, clusterProfileRevision string, refreshCredential []byte, slotPolicy SlotCapabilityPolicy) (RegistrationState, error) {
+	policyCopy := slotPolicy.Clone()
 	state := RegistrationState{
 		RegistrationUID:        registrationUID,
 		ClusterProfileID:       clusterProfileID,
 		ClusterProfileRevision: clusterProfileRevision,
 		refreshCredential:      &opaqueRefreshCredential{bytes: cloneSecret(refreshCredential)},
+		slotPolicy:             &policyCopy,
 	}
 	if err := validateRegistrationState(&state, false); err != nil {
 		state.Destroy()
 		return RegistrationState{}, err
 	}
 	return state, nil
+}
+
+// SlotPolicy returns an independent copy of the immutable server-issued
+// policy projection persisted with this registration.
+func (state *RegistrationState) SlotPolicy() (SlotCapabilityPolicy, bool) {
+	if state == nil || state.slotPolicy == nil {
+		return SlotCapabilityPolicy{}, false
+	}
+	return state.slotPolicy.Clone(), true
 }
 
 // RefreshCredential returns an owned copy of the opaque refresh credential.
@@ -488,14 +502,20 @@ func encodeRegistrationState(state *RegistrationState) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encode managed cluster profile revision: %w", err)
 	}
+	slotPolicy, err := json.Marshal(state.slotPolicy)
+	if err != nil {
+		return nil, fmt.Errorf("encode managed slot capability policy: %w", err)
+	}
 	credential := registrationCredentialBytes(state)
-	payload := make([]byte, 0, len(registrationUID)+len(clusterProfileID)+len(clusterProfileRevision)+base64.RawURLEncoding.EncodedLen(len(credential))+176)
-	payload = append(payload, `{"version":"v2","registrationUid":`...)
+	payload := make([]byte, 0, len(registrationUID)+len(clusterProfileID)+len(clusterProfileRevision)+len(slotPolicy)+base64.RawURLEncoding.EncodedLen(len(credential))+208)
+	payload = append(payload, `{"version":"v3","registrationUid":`...)
 	payload = append(payload, registrationUID...)
 	payload = append(payload, `,"clusterProfileId":`...)
 	payload = append(payload, clusterProfileID...)
 	payload = append(payload, `,"clusterProfileRevision":`...)
 	payload = append(payload, clusterProfileRevision...)
+	payload = append(payload, `,"slotPolicy":`...)
+	payload = append(payload, slotPolicy...)
 	payload = append(payload, `,"refreshCredential":`...)
 	if len(credential) == 0 {
 		payload = append(payload, "null}\n"...)
@@ -530,10 +550,10 @@ func decodeRegistrationState(raw []byte) (RegistrationState, error) {
 		}
 	}()
 	var version string
-	if err := json.Unmarshal(fields["version"], &version); err != nil || version != RegistrationStateVersionV2 {
-		return RegistrationState{}, fmt.Errorf("managed registration state version must be %q; earlier versions are not reinterpreted", RegistrationStateVersionV2)
+	if err := json.Unmarshal(fields["version"], &version); err != nil || version != RegistrationStateVersionV3 {
+		return RegistrationState{}, fmt.Errorf("managed registration state version must be %q; earlier versions are not reinterpreted", RegistrationStateVersionV3)
 	}
-	if err := requireExactKeys(fields, "version", "registrationUid", "clusterProfileId", "clusterProfileRevision", "refreshCredential"); err != nil {
+	if err := requireExactKeys(fields, "version", "registrationUid", "clusterProfileId", "clusterProfileRevision", "slotPolicy", "refreshCredential"); err != nil {
 		return RegistrationState{}, fmt.Errorf("managed registration state %w", err)
 	}
 	var registrationUID, clusterProfileID, clusterProfileRevision string
@@ -551,6 +571,11 @@ func decodeRegistrationState(raw []byte) (RegistrationState, error) {
 		ClusterProfileID:       clusterProfileID,
 		ClusterProfileRevision: clusterProfileRevision,
 	}
+	policy, err := decodeSlotCapabilityPolicy(fields["slotPolicy"])
+	if err != nil {
+		return RegistrationState{}, err
+	}
+	state.slotPolicy = &policy
 	credentialField := bytes.TrimSpace(fields["refreshCredential"])
 	if !bytes.Equal(credentialField, []byte("null")) {
 		credential, err := decodeRefreshCredential(credentialField)
@@ -657,6 +682,12 @@ func validateRegistrationState(state *RegistrationState, allowRevoked bool) erro
 	if err := validateClusterProfileRevision(state.ClusterProfileRevision); err != nil {
 		return err
 	}
+	if state.slotPolicy == nil {
+		return fmt.Errorf("managed slot capability policy is required")
+	}
+	if err := ValidateSlotCapabilityPolicy(*state.slotPolicy); err != nil {
+		return fmt.Errorf("managed slot capability policy: %w", err)
+	}
 	credential := registrationCredentialBytes(state)
 	if len(credential) == 0 {
 		if allowRevoked {
@@ -668,6 +699,30 @@ func validateRegistrationState(state *RegistrationState, allowRevoked bool) erro
 		return err
 	}
 	return nil
+}
+
+func decodeSlotCapabilityPolicy(raw []byte) (SlotCapabilityPolicy, error) {
+	trimmed := bytes.TrimSpace(raw)
+	var policy SlotCapabilityPolicy
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&policy); err != nil {
+		return SlotCapabilityPolicy{}, fmt.Errorf("managed slot capability policy must use the documented canonical shape")
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return SlotCapabilityPolicy{}, fmt.Errorf("managed slot capability policy must contain exactly one object")
+	}
+	if err := ValidateSlotCapabilityPolicy(policy); err != nil {
+		return SlotCapabilityPolicy{}, fmt.Errorf("managed slot capability policy: %w", err)
+	}
+	canonical, err := json.Marshal(policy)
+	if err != nil {
+		return SlotCapabilityPolicy{}, fmt.Errorf("encode managed slot capability policy: %w", err)
+	}
+	if !bytes.Equal(canonical, trimmed) {
+		return SlotCapabilityPolicy{}, fmt.Errorf("managed slot capability policy must use canonical JSON without duplicate or reordered fields")
+	}
+	return policy.Clone(), nil
 }
 
 func validateRefreshCredentialBytes(credential []byte) error {

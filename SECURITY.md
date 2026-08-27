@@ -72,6 +72,10 @@ disclosure timeline with the reporter.
   transport has no insecure/skip-verification path, uses TLS 1.2 or newer, and
   must not be formatted or serialized to reveal its endpoint, SNI, or CA
   material.
+- Keep managed registration state v3 owner-only. It atomically binds the
+  trusted cluster profile revision and server-issued slot-policy projection to
+  the refresh credential; v2 and earlier fail closed. A session policy that
+  differs from enrollment must be rejected before Connect.
 - Pin public client deployments with `AGENT_HOST_IMAGE_REF` set to an immutable
   image digest; moving tags are suitable only for explicit test upgrades.
 - Keep the host, Go toolchain, local clients, tunnel software, and operating

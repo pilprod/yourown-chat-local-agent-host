@@ -107,15 +107,22 @@ func TestEphemeralCredentialConcurrentReadAndDestroy(t *testing.T) {
 func TestSessionGrantRedactsValidatesAndDestroys(t *testing.T) {
 	now := time.Date(2026, 8, 27, 2, 0, 0, 0, time.FixedZone("test", -3*60*60))
 	token := registrationTestCredential("session-secret-do-not-print")
-	grant, err := NewSessionGrant(token, now.Add(5*time.Minute))
+	sourcePolicy := slotPolicyForTest("codex-native", 1)
+	grant, err := NewSessionGrant(token, now.Add(5*time.Minute), sourcePolicy)
 	if err != nil {
 		t.Fatal(err)
 	}
+	sourcePolicy.Profiles[0].ID = "mutated-at-source"
 	if err := grant.validate(now); err != nil {
 		t.Fatal(err)
 	}
 	if !grant.ExpiresAt().Equal(now.Add(5*time.Minute)) || grant.ExpiresAt().Location() != time.UTC {
 		t.Fatalf("ExpiresAt() = %v", grant.ExpiresAt())
+	}
+	policy := grant.SlotPolicy()
+	policy.Profiles[0].ID = "mutated"
+	if !grant.SlotPolicy().Equal(slotPolicyForTest("codex-native", 1)) {
+		t.Fatal("SlotPolicy returned shared mutable storage")
 	}
 	credential, ok := grant.Credential()
 	if !ok || !bytes.Equal(credential, token) {
@@ -138,10 +145,13 @@ func TestSessionGrantRedactsValidatesAndDestroys(t *testing.T) {
 	}
 	grant.Destroy()
 
-	if invalid, err := NewSessionGrant(token, time.Time{}); err == nil || invalid.credential != nil {
+	if invalid, err := NewSessionGrant(token, time.Time{}, slotPolicyForTest("codex-native", 1)); err == nil || invalid.credential != nil {
 		t.Fatalf("NewSessionGrant(zero expiry) = %v, %v", invalid, err)
 	}
-	expired, err := NewSessionGrant(token, now.Add(-time.Second))
+	if invalid, err := NewSessionGrant(token, now.Add(time.Minute), SlotCapabilityPolicy{}); err == nil || invalid.credential != nil {
+		t.Fatalf("NewSessionGrant(invalid policy) = %v, %v", invalid, err)
+	}
+	expired, err := NewSessionGrant(token, now.Add(-time.Second), slotPolicyForTest("codex-native", 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +159,7 @@ func TestSessionGrantRedactsValidatesAndDestroys(t *testing.T) {
 	if err := expired.validate(now); err == nil || !strings.Contains(err.Error(), "expired") {
 		t.Fatalf("expired.validate() error = %v", err)
 	}
-	maximum, err := NewSessionGrant(token, now.Add(maxSessionGrantLifetime))
+	maximum, err := NewSessionGrant(token, now.Add(maxSessionGrantLifetime), slotPolicyForTest("codex-native", 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +167,7 @@ func TestSessionGrantRedactsValidatesAndDestroys(t *testing.T) {
 	if err := maximum.validate(now); err != nil {
 		t.Fatalf("maximum session lifetime rejected: %v", err)
 	}
-	tooLong, err := NewSessionGrant(token, now.Add(maxSessionGrantLifetime+time.Nanosecond))
+	tooLong, err := NewSessionGrant(token, now.Add(maxSessionGrantLifetime+time.Nanosecond), slotPolicyForTest("codex-native", 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,10 +181,12 @@ func TestAuthFlowEnrollPersistsOnlyDurableRegistration(t *testing.T) {
 	store, root := newAuthTestStore(t)
 	enrollmentToken := registrationTestCredential("single-use-enrollment-token")
 	refreshToken := registrationTestCredential("durable-refresh-token")
-	result, err := NewEnrollmentResult("registration-01", refreshToken)
+	sourcePolicy := slotPolicyForTest("codex-native", 1)
+	result, err := NewEnrollmentResult("registration-01", refreshToken, sourcePolicy)
 	if err != nil {
 		t.Fatal(err)
 	}
+	sourcePolicy.Profiles[0].ID = "mutated-at-source"
 	broker := &fakeAuthBroker{}
 	broker.enroll = func(_ context.Context, credential *EphemeralCredential) (EnrollmentResult, error) {
 		got, ok := credential.Bytes()
@@ -215,6 +227,10 @@ func TestAuthFlowEnrollPersistsOnlyDurableRegistration(t *testing.T) {
 		t.Fatalf("stored registration = %v", stored)
 	}
 	zeroSecret(storedRefresh)
+	storedPolicy, ok := stored.SlotPolicy()
+	if !ok || !storedPolicy.Equal(slotPolicyForTest("codex-native", 1)) {
+		t.Fatalf("stored slot policy = %#v, %v", storedPolicy, ok)
+	}
 
 	raw := readRegistrationFile(t, filepath.Join(root, registrationStateFileName))
 	defer zeroSecret(raw)
@@ -327,7 +343,7 @@ func TestAuthFlowEnrollMarksPostAcceptanceFailuresUncertain(t *testing.T) {
 		{
 			name: "create failure",
 			result: func(t *testing.T) EnrollmentResult {
-				result, err := NewEnrollmentResult("registration-01", registrationTestCredential("refresh-after-accept"))
+				result, err := NewEnrollmentResult("registration-01", registrationTestCredential("refresh-after-accept"), slotPolicyForTest("codex-native", 1))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -364,7 +380,7 @@ func TestAuthFlowEnrollMarksPostAcceptanceFailuresUncertain(t *testing.T) {
 func TestAuthFlowConcurrentEnrollConsumesOneCredential(t *testing.T) {
 	store, _ := newAuthTestStore(t)
 	broker := &fakeAuthBroker{enroll: func(context.Context, *EphemeralCredential) (EnrollmentResult, error) {
-		return NewEnrollmentResult("registration-concurrent", registrationTestCredential("concurrent-refresh"))
+		return NewEnrollmentResult("registration-concurrent", registrationTestCredential("concurrent-refresh"), slotPolicyForTest("codex-native", 1))
 	}}
 	flow := mustNewAuthFlow(t, broker, store, "cluster-01", authTestNow)
 
@@ -411,7 +427,7 @@ func TestAuthFlowConcurrentEnrollConsumesOneCredential(t *testing.T) {
 func TestAuthFlowMintSessionUsesRefreshTransiently(t *testing.T) {
 	store, root := newAuthTestStore(t)
 	refreshToken := registrationTestCredential("stored-refresh")
-	state, err := NewRegistrationState("registration-01", "cluster-01", testClusterProfileRevision, refreshToken)
+	state, err := NewRegistrationState("registration-01", "cluster-01", testClusterProfileRevision, refreshToken, slotPolicyForTest("codex-native", 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -436,7 +452,7 @@ func TestAuthFlowMintSessionUsesRefreshTransiently(t *testing.T) {
 		}
 		zeroSecret(got)
 		broker.retainMintCredential(credential)
-		return NewSessionGrant(sessionToken, expiresAt)
+		return NewSessionGrant(sessionToken, expiresAt, slotPolicyForTest("codex-native", 1))
 	}
 	flow := mustNewAuthFlow(t, broker, store, "cluster-01", authTestNow)
 	grant, err := flow.MintSession(context.Background())
@@ -536,7 +552,7 @@ func TestAuthFlowMintSessionRejectsAndDestroysInvalidBrokerGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	sessionToken := registrationTestCredential("expired-session")
-	returned, err := NewSessionGrant(sessionToken, authTestNow().Add(-time.Second))
+	returned, err := NewSessionGrant(sessionToken, authTestNow().Add(-time.Second), slotPolicyForTest("codex-native", 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -554,6 +570,51 @@ func TestAuthFlowMintSessionRejectsAndDestroysInvalidBrokerGrant(t *testing.T) {
 	}
 }
 
+func TestAuthFlowMintSessionRejectsPolicyReplacement(t *testing.T) {
+	tests := []struct {
+		name   string
+		policy SlotCapabilityPolicy
+	}{
+		{name: "profile ID", policy: slotPolicyForTest("claude-native", 1)},
+		{name: "digest", policy: func() SlotCapabilityPolicy {
+			policy := slotPolicyForTest("codex-native", 1)
+			policy.Digest = strings.Repeat("b", 64)
+			return policy
+		}()},
+		{name: "maximum slots", policy: slotPolicyForTest("codex-native", 2)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			store, _ := newAuthTestStore(t)
+			state := authTestRegistration(t, "registration-01", "cluster-01", "stored-refresh")
+			defer state.Destroy()
+			if err := store.Create(&state); err != nil {
+				t.Fatal(err)
+			}
+			returned, err := NewSessionGrant(
+				registrationTestCredential("policy-replacement-session"),
+				authTestNow().Add(time.Minute),
+				test.policy,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			broker := &fakeAuthBroker{mint: func(context.Context, string, *EphemeralCredential) (SessionGrant, error) {
+				return returned, nil
+			}}
+			flow := mustNewAuthFlow(t, broker, store, "cluster-01", authTestNow)
+			grant, err := flow.MintSession(context.Background())
+			grant.Destroy()
+			if err == nil || !strings.Contains(err.Error(), "differs from enrollment") {
+				t.Fatalf("MintSession() error = %v", err)
+			}
+			if credential, ok := returned.Credential(); ok || credential != nil {
+				t.Fatal("policy-replacement grant was not destroyed")
+			}
+		})
+	}
+}
+
 func TestAuthFlowMintSessionDestroysGrantReturnedWithError(t *testing.T) {
 	store, _ := newAuthTestStore(t)
 	state := authTestRegistration(t, "registration-01", "cluster-01", "stored-refresh")
@@ -562,7 +623,7 @@ func TestAuthFlowMintSessionDestroysGrantReturnedWithError(t *testing.T) {
 		t.Fatal(err)
 	}
 	brokerFailure := errors.New("mint failed")
-	returned, err := NewSessionGrant(registrationTestCredential("discarded-session"), authTestNow().Add(time.Minute))
+	returned, err := NewSessionGrant(registrationTestCredential("discarded-session"), authTestNow().Add(time.Minute), slotPolicyForTest("codex-native", 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -809,7 +870,7 @@ func authTestRegistration(t *testing.T, registrationUID, clusterProfileID, seed 
 
 func authTestRegistrationWithRevision(t *testing.T, registrationUID, clusterProfileID, clusterProfileRevision, seed string) RegistrationState {
 	t.Helper()
-	state, err := NewRegistrationState(registrationUID, clusterProfileID, clusterProfileRevision, registrationTestCredential(seed))
+	state, err := NewRegistrationState(registrationUID, clusterProfileID, clusterProfileRevision, registrationTestCredential(seed), slotPolicyForTest("codex-native", 1))
 	if err != nil {
 		t.Fatal(err)
 	}

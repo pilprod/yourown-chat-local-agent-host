@@ -176,9 +176,12 @@ and transport formatting/JSON paths redact the endpoint, SNI, and trust
 material. This is connection configuration only: it does not dial, enroll, or
 send credentials by itself.
 
-Durable registration state is v2 and binds both the cluster profile ID and its
-exact revision. State v1 is rejected rather than migrated; changing the trusted
-endpoint, SNI, or CA requires an explicit re-enrollment/recovery decision.
+Durable registration state is v3 and atomically binds the cluster profile ID,
+its exact revision, the refresh credential, and the immutable server-issued
+slot-policy projection. State v2 and earlier is rejected rather than migrated;
+changing the trusted endpoint, SNI, CA, or enrollment policy requires an
+explicit re-enrollment/recovery decision. Minted sessions must repeat the exact
+persisted policy or the client destroys the session grant and fails closed.
 
 ## What doctor proves
 

@@ -3,6 +3,7 @@ package managed
 import (
 	"fmt"
 	"regexp"
+	"slices"
 )
 
 const SlotCapabilityPolicyVersionV1 uint32 = 1
@@ -17,16 +18,40 @@ var slotPolicyDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 // absent: the client only selects issued profile IDs and echoes the policy
 // digest during Connect.
 type SlotCapabilityPolicy struct {
-	Version  uint32
-	Digest   string
-	Profiles []SlotCapabilityProfile
+	Version  uint32                  `json:"version"`
+	Digest   string                  `json:"digest"`
+	Profiles []SlotCapabilityProfile `json:"profiles"`
 }
 
 // SlotCapabilityProfile grants a bounded number of slots under one opaque,
 // server-issued profile identity.
 type SlotCapabilityProfile struct {
-	ID       string
-	MaxSlots uint32
+	ID       string `json:"id"`
+	MaxSlots uint32 `json:"maxSlots"`
+}
+
+// Clone returns a defensively owned policy projection. Callers cannot mutate
+// registration or session authority through the returned profile slice.
+func (policy SlotCapabilityPolicy) Clone() SlotCapabilityPolicy {
+	policy.Profiles = slices.Clone(policy.Profiles)
+	return policy
+}
+
+// Equal reports exact equality of two already-projected server policies. The
+// digest remains part of the comparison: a session response cannot silently
+// replace the policy persisted at enrollment even if its visible profiles
+// happen to look the same.
+func (policy SlotCapabilityPolicy) Equal(other SlotCapabilityPolicy) bool {
+	return policy.Version == other.Version &&
+		policy.Digest == other.Digest &&
+		slices.Equal(policy.Profiles, other.Profiles)
+}
+
+// ValidateSlotCapabilityPolicy checks a server policy projection without
+// binding it to a local capacity plan.
+func ValidateSlotCapabilityPolicy(policy SlotCapabilityPolicy) error {
+	_, err := validateSlotCapabilityPolicy(policy)
+	return err
 }
 
 // ConnectAdvertisement is the complete non-secret slot claim which a future

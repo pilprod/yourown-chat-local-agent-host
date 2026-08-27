@@ -76,7 +76,8 @@ and validation boundary. Managed doctor also requires a separate owner-trusted
 ClusterProfile v1. It accepts only a strict HTTPS broker endpoint and either
 system roots or a parsed inline CA bundle, has no insecure or
 Cloudflare-specific mode, and produces a canonical revision. Durable
-registration state v2 binds both that profile ID and revision; v1 registration
+registration state v3 binds that profile ID and revision together with the
+immutable server-issued slot-policy projection. v2 and earlier registration
 state is rejected rather than silently migrated.
 
 For a native slot, keep host configuration in canonical `AGENT_HOST_*`

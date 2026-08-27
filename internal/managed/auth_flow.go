@@ -123,18 +123,30 @@ func (*EphemeralCredential) UnmarshalJSON([]byte) error {
 type EnrollmentResult struct {
 	RegistrationUID   string
 	RefreshCredential *EphemeralCredential
+	slotPolicy        SlotCapabilityPolicy
 }
 
 // NewEnrollmentResult validates and copies one broker enrollment response.
-func NewEnrollmentResult(registrationUID string, refreshCredential []byte) (EnrollmentResult, error) {
+func NewEnrollmentResult(registrationUID string, refreshCredential []byte, slotPolicy SlotCapabilityPolicy) (EnrollmentResult, error) {
 	if err := validateRegistrationUID(registrationUID); err != nil {
 		return EnrollmentResult{}, err
+	}
+	if err := ValidateSlotCapabilityPolicy(slotPolicy); err != nil {
+		return EnrollmentResult{}, fmt.Errorf("managed enrollment slot capability policy: %w", err)
 	}
 	credential, err := NewEphemeralCredential(refreshCredential)
 	if err != nil {
 		return EnrollmentResult{}, fmt.Errorf("managed enrollment refresh credential: %w", err)
 	}
-	return EnrollmentResult{RegistrationUID: registrationUID, RefreshCredential: &credential}, nil
+	return EnrollmentResult{RegistrationUID: registrationUID, RefreshCredential: &credential, slotPolicy: slotPolicy.Clone()}, nil
+}
+
+// SlotPolicy returns an independent copy of the policy issued with enrollment.
+func (result *EnrollmentResult) SlotPolicy() SlotCapabilityPolicy {
+	if result == nil {
+		return SlotCapabilityPolicy{}
+	}
+	return result.slotPolicy.Clone()
 }
 
 // Destroy clears the returned refresh credential.
@@ -168,20 +180,24 @@ func (*EnrollmentResult) UnmarshalJSON([]byte) error {
 type SessionGrant struct {
 	expiresAt  time.Time
 	credential *EphemeralCredential
+	slotPolicy SlotCapabilityPolicy
 }
 
 // NewSessionGrant validates and copies a session credential and requires a
 // nonzero expiry. AuthFlow additionally rejects a grant that is not in the
 // future according to its local clock.
-func NewSessionGrant(sessionCredential []byte, expiresAt time.Time) (SessionGrant, error) {
+func NewSessionGrant(sessionCredential []byte, expiresAt time.Time, slotPolicy SlotCapabilityPolicy) (SessionGrant, error) {
 	if expiresAt.IsZero() {
 		return SessionGrant{}, fmt.Errorf("managed session grant expiry is required")
+	}
+	if err := ValidateSlotCapabilityPolicy(slotPolicy); err != nil {
+		return SessionGrant{}, fmt.Errorf("managed session slot capability policy: %w", err)
 	}
 	credential, err := NewEphemeralCredential(sessionCredential)
 	if err != nil {
 		return SessionGrant{}, fmt.Errorf("managed session credential: %w", err)
 	}
-	return SessionGrant{expiresAt: expiresAt.UTC(), credential: &credential}, nil
+	return SessionGrant{expiresAt: expiresAt.UTC(), credential: &credential, slotPolicy: slotPolicy.Clone()}, nil
 }
 
 // ExpiresAt returns the broker-provided session expiry in UTC.
@@ -190,6 +206,15 @@ func (grant *SessionGrant) ExpiresAt() time.Time {
 		return time.Time{}
 	}
 	return grant.expiresAt
+}
+
+// SlotPolicy returns an independent copy of the immutable policy repeated by
+// the session-mint response.
+func (grant *SessionGrant) SlotPolicy() SlotCapabilityPolicy {
+	if grant == nil {
+		return SlotCapabilityPolicy{}
+	}
+	return grant.slotPolicy.Clone()
 }
 
 // Credential returns a caller-owned session credential copy. Clear the copy
@@ -224,6 +249,9 @@ func (grant *SessionGrant) validate(now time.Time) error {
 	}
 	if grant.expiresAt.Sub(now) > maxSessionGrantLifetime {
 		return fmt.Errorf("managed session grant lifetime exceeds %s", maxSessionGrantLifetime)
+	}
+	if err := ValidateSlotCapabilityPolicy(grant.slotPolicy); err != nil {
+		return fmt.Errorf("managed session grant slot capability policy: %w", err)
 	}
 	return nil
 }
@@ -357,7 +385,11 @@ func (flow *AuthFlow) Enroll(ctx context.Context, enrollmentCredential *Ephemera
 		return enrollmentPersistenceUncertain(fmt.Errorf("broker response contains an invalid refresh credential"))
 	}
 	defer zeroSecret(refreshCredential)
-	state, err := NewRegistrationState(result.RegistrationUID, flow.clusterProfileID, flow.clusterProfileRevision, refreshCredential)
+	policy := result.SlotPolicy()
+	if err := ValidateSlotCapabilityPolicy(policy); err != nil {
+		return enrollmentPersistenceUncertain(fmt.Errorf("validate accepted managed slot capability policy: %w", err))
+	}
+	state, err := NewRegistrationState(result.RegistrationUID, flow.clusterProfileID, flow.clusterProfileRevision, refreshCredential, policy)
 	if err != nil {
 		return enrollmentPersistenceUncertain(fmt.Errorf("validate accepted managed registration: %w", err))
 	}
@@ -396,6 +428,10 @@ func (flow *AuthFlow) MintSession(ctx context.Context) (SessionGrant, error) {
 	if state.ClusterProfileID != flow.clusterProfileID || state.ClusterProfileRevision != flow.clusterProfileRevision {
 		return SessionGrant{}, fmt.Errorf("%w: durable binding differs from the trusted profile", ErrRegistrationClusterMismatch)
 	}
+	registeredPolicy, ok := state.SlotPolicy()
+	if !ok {
+		return SessionGrant{}, fmt.Errorf("managed registration has no slot capability policy")
+	}
 	refreshBytes, ok := state.RefreshCredential()
 	if !ok {
 		return SessionGrant{}, fmt.Errorf("managed registration has no active refresh credential")
@@ -418,6 +454,10 @@ func (flow *AuthFlow) MintSession(ctx context.Context) (SessionGrant, error) {
 	if err := grant.validate(flow.now()); err != nil {
 		grant.Destroy()
 		return SessionGrant{}, fmt.Errorf("validate managed session grant: %w", err)
+	}
+	if !grant.SlotPolicy().Equal(registeredPolicy) {
+		grant.Destroy()
+		return SessionGrant{}, fmt.Errorf("managed session grant slot capability policy differs from enrollment")
 	}
 	return grant, nil
 }
