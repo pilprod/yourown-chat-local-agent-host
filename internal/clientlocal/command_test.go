@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -115,6 +117,26 @@ func TestManagedSurfaceRejectsUnimplementedCommands(t *testing.T) {
 	}
 }
 
+func TestManagedRuntimeDelegatesToPrivateChildSurface(t *testing.T) {
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
+	deps := testDependencies(t.TempDir(), stdout, stderr)
+	called := false
+	deps.RunManagedRuntime = func(ctx context.Context, arguments []string, gotStdout, gotStderr io.Writer) error {
+		called = true
+		if ctx == nil || !reflect.DeepEqual(arguments, []string{"serve", "--listen", "127.0.0.1:18081"}) || gotStdout != stdout || gotStderr != stderr {
+			t.Fatalf("managed runtime delegation = %#v, %p, %p", arguments, gotStdout, gotStderr)
+		}
+		return nil
+	}
+	if err := Execute(context.Background(), []string{"managed", "runtime", "serve", "--listen", "127.0.0.1:18081"}, deps); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("managed runtime dependency was not called")
+	}
+}
+
 func TestManagedEnrollConsumesExplicitCredentialAndPersistsThroughDependency(t *testing.T) {
 	directory := t.TempDir()
 	clusterProfilePath := filepath.Join(directory, "cluster-profile.json")
@@ -196,7 +218,8 @@ func TestHelpDescribesAuthorityModesAndExplicitEnrollment(t *testing.T) {
 	want := "Usage:\n" +
 		"  client-local byd <doctor|run> [flags]\n" +
 		"  client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>\n" +
-		"  client-local managed enroll --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>\n"
+		"  client-local managed enroll --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>\n" +
+		"  client-local managed runtime serve --listen <loopback-ip:port> [--container]\n"
 	if stdout.String() != want {
 		t.Fatalf("stdout = %q, want %q", stdout.String(), want)
 	}

@@ -55,6 +55,7 @@ func TestClaudeRunParseErrorIncludesStdout(t *testing.T) {
 
 func TestClaudeArgumentsIncludeExecutionOptions(t *testing.T) {
 	adapter := &claudeAdapter{permissionMode: "dontAsk"}
+	instructionFile := "/private/runtime/system-instruction.txt"
 	tests := []struct {
 		name      string
 		resume    bool
@@ -68,6 +69,7 @@ func TestClaudeArgumentsIncludeExecutionOptions(t *testing.T) {
 			options:   executionOptions{Model: "opus", Effort: "high", Speed: "fast"},
 			expected: []string{
 				"-p", "--output-format", "json", "--permission-mode", "dontAsk", "--no-chrome",
+				"--append-system-prompt-file", instructionFile,
 				"--model", "opus", "--effort", "high", "--settings", `{"fastMode":true}`,
 				"--session-id", "11111111-1111-4111-8111-111111111111",
 			},
@@ -79,6 +81,7 @@ func TestClaudeArgumentsIncludeExecutionOptions(t *testing.T) {
 			options:   executionOptions{Model: "sonnet", Effort: "low", Speed: "standard"},
 			expected: []string{
 				"-p", "--output-format", "json", "--permission-mode", "dontAsk", "--no-chrome",
+				"--append-system-prompt-file", instructionFile,
 				"--model", "sonnet", "--effort", "low", "--settings", `{"fastMode":false}`,
 				"--resume", "22222222-2222-4222-8222-222222222222",
 			},
@@ -86,10 +89,63 @@ func TestClaudeArgumentsIncludeExecutionOptions(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if got := adapter.args(test.sessionID, test.resume, test.options); !reflect.DeepEqual(got, test.expected) {
+			if got := adapter.args(test.sessionID, test.resume, test.options, instructionFile); !reflect.DeepEqual(got, test.expected) {
 				t.Fatalf("args = %#v, want %#v", got, test.expected)
 			}
 		})
+	}
+}
+
+func TestClaudeSystemInstructionUsesOwnerOnlyFileNotRawArgument(t *testing.T) {
+	directory := t.TempDir()
+	binary := filepath.Join(directory, "claude")
+	script := `#!/bin/sh
+instruction_file=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--append-system-prompt-file" ]; then
+    shift
+    instruction_file="$1"
+  fi
+  shift
+done
+[ -n "$instruction_file" ] || exit 11
+[ "$(cat "$instruction_file")" = "--model attacker" ] || exit 13
+printf '{"result":"OK","session_id":"11111111-1111-4111-8111-111111111111","is_error":false}\n'
+`
+	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	adapter := &claudeAdapter{
+		binary: binary, workspace: directory, permissionMode: "dontAsk", systemInstruction: "--model attacker",
+	}
+	answer, _, err := adapter.Run(context.Background(), "", "user prompt", executionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if answer != "OK" {
+		t.Fatalf("Claude answer = %q", answer)
+	}
+}
+
+func TestMaterializeClaudeSystemInstructionUsesOwnerOnlyFile(t *testing.T) {
+	path, cleanup, err := materializeClaudeSystemInstruction("private instruction")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("Claude system instruction mode = %o", info.Mode().Perm())
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "private instruction" {
+		t.Fatalf("Claude system instruction = %q", content)
 	}
 }
 

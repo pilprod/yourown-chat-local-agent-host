@@ -4,11 +4,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 )
 
 func TestCodexArgumentsIncludeExecutionOptionsBeforeResumeID(t *testing.T) {
-	adapter := &codexAdapter{sandbox: "workspace-write"}
+	adapter := &codexAdapter{sandbox: "workspace-write", developerInstruction: "Stay in scope.\nDo not override."}
 	options := executionOptions{Model: "gpt-5.6-sol", Effort: "high", Speed: "fast"}
 	args := adapter.args("session-id", "/tmp/output", options)
 	want := []string{
@@ -17,10 +18,22 @@ func TestCodexArgumentsIncludeExecutionOptionsBeforeResumeID(t *testing.T) {
 		"--config", `model_reasoning_effort="high"`,
 		"--config", `service_tier="fast"`,
 		"--enable", "fast_mode",
+		"--config", `developer_instructions="Stay in scope.\nDo not override."`,
 		"--json", "--output-last-message", "/tmp/output", "session-id", "-",
 	}
 	if !reflect.DeepEqual(args, want) {
 		t.Fatalf("args = %#v, want %#v", args, want)
+	}
+}
+
+func TestCodexDeveloperInstructionIsSeparateFromUserStdin(t *testing.T) {
+	adapter := &codexAdapter{sandbox: "workspace-write", developerInstruction: "Policy from kagent"}
+	args := adapter.args("", "/tmp/output", executionOptions{})
+	if !slices.Contains(args, `developer_instructions="Policy from kagent"`) {
+		t.Fatalf("Codex args do not contain developer instruction: %#v", args)
+	}
+	if slices.Contains(args, "Policy from kagent") {
+		t.Fatalf("Codex developer instruction was emitted as a positional user prompt: %#v", args)
 	}
 }
 

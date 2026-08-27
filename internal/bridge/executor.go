@@ -21,6 +21,8 @@ type agentExecutor struct {
 	adapter     AgentAdapter
 	sessions    *sessionStore
 	catalog     executionCatalog
+	namespace   string
+	fixed       *executionOptions
 	turnTimeout time.Duration
 	limiter     chan struct{}
 	active      sync.Map
@@ -49,6 +51,17 @@ func (e *agentExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestConte
 	if err != nil {
 		return e.fail(ctx, reqCtx, queue, "invalid execution profile: "+err.Error())
 	}
+	if e.fixed != nil {
+		if profilePresent && (requestedOptions.Model != "" || requestedOptions.Effort != "") {
+			return e.fail(ctx, reqCtx, queue, "model and effort are controlled by the managed kagent revision")
+		}
+		speed := requestedOptions.Speed
+		if speed == "" {
+			speed = e.fixed.Speed
+		}
+		requestedOptions = executionOptions{Model: e.fixed.Model, Effort: e.fixed.Effort, Speed: speed}
+		profilePresent = true
+	}
 	select {
 	case e.limiter <- struct{}{}:
 		defer func() { <-e.limiter }()
@@ -68,8 +81,12 @@ func (e *agentExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestConte
 		return fmt.Errorf("write working state: %w", err)
 	}
 
-	invocationKey := e.name + "/" + reqCtx.ContextID + "/" + reqCtx.Message.ID
-	sessionKey := e.name + "/" + reqCtx.ContextID
+	keyPrefix := e.name
+	if e.namespace != "" {
+		keyPrefix = e.namespace + "/" + keyPrefix
+	}
+	invocationKey := keyPrefix + "/" + reqCtx.ContextID + "/" + reqCtx.Message.ID
+	sessionKey := keyPrefix + "/" + reqCtx.ContextID
 
 	previousSessionID, pinnedProfile, profileKnown := e.sessions.executionContext(sessionKey)
 	effectiveOptions, pinProfile, err := resolveExecutionOptions(previousSessionID, pinnedProfile, profileKnown, requestedOptions, profilePresent)

@@ -14,6 +14,7 @@ import (
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/bydctl"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/clientlocal"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managed"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimeapp"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/substrateclient"
 )
@@ -49,6 +50,7 @@ func productionDependencies() clientlocal.Dependencies {
 		LoadClusterProfile:       managed.LoadClusterProfile,
 		BuildManagedPlan:         managed.BuildPlan,
 		LoadEnrollmentCredential: managed.LoadEnrollmentCredential,
+		RunManagedRuntime:        managedruntimeapp.Execute,
 		EnrollManaged: func(ctx context.Context, profile managed.ClusterProfile, stateRoot string, credential *managed.EphemeralCredential) error {
 			client, err := substrateclient.NewClient(profile)
 			if err != nil {

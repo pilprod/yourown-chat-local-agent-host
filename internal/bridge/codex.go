@@ -15,10 +15,11 @@ import (
 )
 
 type codexAdapter struct {
-	binary    string
-	workspace string
-	sandbox   string
-	catalog   executionCatalog
+	binary               string
+	workspace            string
+	sandbox              string
+	developerInstruction string
+	catalog              executionCatalog
 }
 
 func newCodexAdapter(cfg Config) (*codexAdapter, error) {
@@ -85,6 +86,7 @@ func readFileLimited(path string, limit int) ([]byte, error) {
 func (a *codexAdapter) args(previousSessionID, outputPath string, options executionOptions) []string {
 	if previousSessionID != "" {
 		args := appendCodexExecutionOptions([]string{"exec", "resume"}, options)
+		args = appendCodexDeveloperInstruction(args, a.developerInstruction)
 		if a.sandbox == "danger-full-access" {
 			args = append(args, "--dangerously-bypass-approvals-and-sandbox")
 		}
@@ -92,6 +94,7 @@ func (a *codexAdapter) args(previousSessionID, outputPath string, options execut
 	}
 
 	args := appendCodexExecutionOptions([]string{"exec"}, options)
+	args = appendCodexDeveloperInstruction(args, a.developerInstruction)
 	args = append(args, "--json", "--color", "never")
 	switch a.sandbox {
 	case "workspace-write":
@@ -107,6 +110,17 @@ func (a *codexAdapter) args(previousSessionID, outputPath string, options execut
 		args = append(args, "--sandbox", a.sandbox)
 	}
 	return append(args, "--output-last-message", outputPath, "-")
+}
+
+func appendCodexDeveloperInstruction(args []string, instruction string) []string {
+	if strings.TrimSpace(instruction) == "" {
+		return args
+	}
+	encoded, err := json.Marshal(instruction)
+	if err != nil {
+		panic(err)
+	}
+	return append(args, "--config", "developer_instructions="+string(encoded))
 }
 
 func appendCodexExecutionOptions(args []string, options executionOptions) []string {

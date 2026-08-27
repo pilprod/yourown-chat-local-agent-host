@@ -28,6 +28,7 @@ type Dependencies struct {
 	BuildManagedPlan         func(managed.Config) (managed.Plan, error)
 	LoadEnrollmentCredential func(string) (*managed.EphemeralCredential, error)
 	EnrollManaged            func(context.Context, managed.ClusterProfile, string, *managed.EphemeralCredential) error
+	RunManagedRuntime        func(context.Context, []string, io.Writer, io.Writer) error
 }
 
 // Execute dispatches one authority mode. Managed enrollment is explicit and
@@ -65,6 +66,11 @@ func executeManaged(ctx context.Context, arguments []string, deps Dependencies) 
 		return managedDoctor(ctx, arguments[1:], deps)
 	case "enroll":
 		return managedEnroll(ctx, arguments[1:], deps)
+	case "runtime":
+		if deps.RunManagedRuntime == nil {
+			return fmt.Errorf("client-local managed runtime dependency is incomplete")
+		}
+		return deps.RunManagedRuntime(ctx, arguments[1:], deps.Stdout, deps.Stderr)
 	case "help", "-h", "--help":
 		printManagedUsage(deps.Stdout)
 		return nil
@@ -175,12 +181,14 @@ func printUsage(output io.Writer) {
 	fmt.Fprintln(output, "  client-local byd <doctor|run> [flags]")
 	fmt.Fprintln(output, "  client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>")
 	fmt.Fprintln(output, "  client-local managed enroll --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>")
+	fmt.Fprintln(output, "  client-local managed runtime serve --listen <loopback-ip:port> [--container]")
 }
 
 func printManagedUsage(output io.Writer) {
 	fmt.Fprintln(output, "Usage:")
 	fmt.Fprintln(output, "  client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>")
 	fmt.Fprintln(output, "  client-local managed enroll --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>")
+	fmt.Fprintln(output, "  client-local managed runtime serve --listen <loopback-ip:port> [--container]")
 }
 
 func printManagedDoctorUsage(flags *flag.FlagSet) {
