@@ -445,6 +445,142 @@ func TestRunSessionAcceptsActorIngressAndKeepsSessionUsable(t *testing.T) {
 	}
 }
 
+func TestRunSessionBindingFactoryUsesReadyGenerationAndCleansAfterChannels(t *testing.T) {
+	readyGate := make(chan struct{})
+	brokerOpened := make(chan struct{})
+	rpc, scriptResults, cleanup := startScriptedBroker(t, func(stream grpc.BidiStreamingServer[externalproviderpb.ClientFrame, externalproviderpb.ServerFrame]) error {
+		if _, err := receiveHello(stream); err != nil {
+			return err
+		}
+		<-readyGate
+		if err := sendReady(stream, 77, 2, 1024); err != nil {
+			return err
+		}
+		if err := sendServerOpen(stream, 77, 2, externalproviderpb.ChannelKind_CHANNEL_KIND_EXECUTION_GRPC, "slot-a"); err != nil {
+			return err
+		}
+		ack, err := stream.Recv()
+		if err != nil || !ack.GetOpenAck().GetAccepted() {
+			return fmt.Errorf("post-Ready execution channel was not accepted: %v", err)
+		}
+		close(brokerOpened)
+		<-stream.Context().Done()
+		return nil
+	})
+	defer cleanup()
+
+	grant, advertisement := newSessionInputs(t, "slot-a")
+	factoryCalled := make(chan struct{})
+	acceptorDone := make(chan struct{})
+	shutdownCalled := make(chan struct{})
+	var acceptorOnce sync.Once
+	factory := func(factoryContext context.Context, generation uint64) (SessionBinding, error) {
+		if generation != 77 {
+			return SessionBinding{}, fmt.Errorf("factory generation = %d", generation)
+		}
+		if outgoing, _ := metadata.FromOutgoingContext(factoryContext); len(outgoing.Get(authorizationMetadataKey)) != 0 {
+			return SessionBinding{}, fmt.Errorf("factory inherited Connect authorization")
+		}
+		close(factoryCalled)
+		blocking := func(ctx context.Context, _ net.Conn) error {
+			<-ctx.Done()
+			acceptorOnce.Do(func() { close(acceptorDone) })
+			return nil
+		}
+		return SessionBinding{
+			Acceptors: SessionAcceptors{
+				ExecutionGRPC: map[string]ExecutionAcceptor{"slot-a": blocking},
+				ActorIngress:  map[string]ActorIngressAcceptor{"slot-a": blocking},
+			},
+			Shutdown: func(context.Context) error {
+				select {
+				case <-acceptorDone:
+					close(shutdownCalled)
+					return nil
+				default:
+					return fmt.Errorf("binding shutdown ran before logical channels closed")
+				}
+			},
+		}, nil
+	}
+	ctx, cancel := context.WithCancel(metadata.NewOutgoingContext(context.Background(), metadata.Pairs(authorizationMetadataKey, "Bearer caller-value")))
+	result := make(chan error, 1)
+	go func() {
+		result <- RunSessionWithBindingFactory(ctx, rpc, testRegistration, grant, advertisement, factory)
+	}()
+	select {
+	case <-factoryCalled:
+		t.Fatal("binding factory ran before Broker Ready")
+	default:
+	}
+	close(readyGate)
+	waitTestResult(t, factoryCalled)
+	waitTestResult(t, brokerOpened)
+	cancel()
+	if err := waitTestResult(t, result); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunSessionWithBindingFactory() error = %v, want context.Canceled", err)
+	}
+	waitTestResult(t, shutdownCalled)
+	if err := waitTestResult(t, scriptResults); err != nil {
+		t.Fatalf("broker script error = %v", err)
+	}
+}
+
+func TestRunSessionBindingFactoryValidatesAndAlwaysCleans(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		factoryErr error
+		cleanupErr error
+		want       error
+	}{
+		{name: "invalid acceptors", want: nil},
+		{name: "factory failure", factoryErr: errors.New("private local path"), want: ErrSessionBinding},
+		{name: "cleanup failure", cleanupErr: errors.New("private cleanup detail"), want: ErrSessionCleanup},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			rpc, scriptResults, cleanup := startScriptedBroker(t, func(stream grpc.BidiStreamingServer[externalproviderpb.ClientFrame, externalproviderpb.ServerFrame]) error {
+				if _, err := receiveHello(stream); err != nil {
+					return err
+				}
+				if err := sendReady(stream, 5, 1, 1024); err != nil {
+					return err
+				}
+				<-stream.Context().Done()
+				return nil
+			})
+			defer cleanup()
+			grant, advertisement := newSessionInputs(t, "slot-a")
+			shutdowns := 0
+			factory := func(context.Context, uint64) (SessionBinding, error) {
+				return SessionBinding{
+					Acceptors: SessionAcceptors{},
+					Shutdown: func(context.Context) error {
+						shutdowns++
+						return test.cleanupErr
+					},
+				}, test.factoryErr
+			}
+			err := RunSessionWithBindingFactory(context.Background(), rpc, testRegistration, grant, advertisement, factory)
+			if test.want != nil {
+				if !errors.Is(err, test.want) {
+					t.Fatalf("RunSessionWithBindingFactory() error = %v, want %v", err, test.want)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "acceptors must exactly match") {
+				t.Fatalf("RunSessionWithBindingFactory() error = %v, want exact acceptor validation", err)
+			}
+			if strings.Contains(fmt.Sprint(err), "private") {
+				t.Fatalf("session error leaked local detail: %v", err)
+			}
+			if shutdowns != 1 {
+				t.Fatalf("binding shutdown calls = %d, want 1", shutdowns)
+			}
+			if scriptErr := waitTestResult(t, scriptResults); scriptErr != nil {
+				t.Fatalf("broker script error = %v", scriptErr)
+			}
+		})
+	}
+}
+
 func TestPrepareSessionRequiresExactActorIngressAcceptors(t *testing.T) {
 	for _, ingress := range []map[string]ActorIngressAcceptor{
 		nil,

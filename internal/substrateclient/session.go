@@ -40,6 +40,10 @@ const (
 	// Every frame, including Hello, crosses this single bounded sender.
 	sessionSendQueueDepth = 256
 	executionCloseTimeout = 5 * time.Second
+	// A managed launcher may have a declarative stop timeout of up to five
+	// minutes. The post-session binding must receive enough time to prove that
+	// every owned process/container is gone before a replacement can start.
+	sessionBindingCleanupTimeout = 5*time.Minute + 15*time.Second
 )
 
 var (
@@ -55,6 +59,12 @@ var (
 	ErrExecutionBackpressure = errors.New("managed Substrate execution receive queue is full")
 	// ErrSessionClosed reports a transport-neutral local session shutdown.
 	ErrSessionClosed = errors.New("managed Substrate session is closed")
+	// ErrSessionBinding reports a local post-Ready slot binding failure without
+	// exposing private paths, executables, or runtime policy diagnostics.
+	ErrSessionBinding = errors.New("managed Substrate session binding failed")
+	// ErrSessionCleanup reports that one or more locally owned runtimes could
+	// not be stopped definitively after the Connect stream ended.
+	ErrSessionCleanup = errors.New("managed Substrate session cleanup failed")
 )
 
 // ExecutionAcceptor serves one broker-opened EXECUTION_GRPC byte stream. The
@@ -77,6 +87,19 @@ type SessionAcceptors struct {
 	ExecutionGRPC map[string]ExecutionAcceptor
 	ActorIngress  map[string]ActorIngressAcceptor
 }
+
+// SessionBinding is created only after the Broker has assigned the exact
+// provider-session generation. Shutdown is called exactly once after all
+// logical channels have been closed, on every terminal session path.
+type SessionBinding struct {
+	Acceptors SessionAcceptors
+	Shutdown  func(context.Context) error
+}
+
+// SessionBindingFactory binds local slot controllers to the exact generation
+// returned in the first Ready frame. It must not start a replacement session
+// or retain the short-lived Connect credential.
+type SessionBindingFactory func(context.Context, uint64) (SessionBinding, error)
 
 // RunSession consumes one short-lived SessionGrant and runs one authenticated
 // ExternalProviderBroker.Connect stream until its context or transport ends.
@@ -106,6 +129,27 @@ func RunSessionWithAcceptors(
 	return runSession(ctx, rpc, registrationUID, grant, advertisement, acceptors, true)
 }
 
+// RunSessionWithBindingFactory establishes Connect before constructing slot
+// controllers, then supplies the exact Broker generation to the factory. This
+// is the managed native/Docker entrypoint; compatibility callers keep using
+// RunSession or RunSessionWithAcceptors.
+func RunSessionWithBindingFactory(
+	ctx context.Context,
+	rpc externalproviderpb.ExternalProviderBrokerClient,
+	registrationUID string,
+	grant *managed.SessionGrant,
+	advertisement managed.ConnectAdvertisement,
+	factory SessionBindingFactory,
+) error {
+	if factory == nil {
+		if grant != nil {
+			grant.Destroy()
+		}
+		return fmt.Errorf("managed Substrate session binding factory is required")
+	}
+	return runSessionFactory(ctx, rpc, registrationUID, grant, advertisement, factory)
+}
+
 func runSession(
 	ctx context.Context,
 	rpc externalproviderpb.ExternalProviderBrokerClient,
@@ -132,6 +176,43 @@ func runSession(
 	if err != nil {
 		return err
 	}
+	return connectSession(ctx, rpc, grant, prepared, nil)
+}
+
+func runSessionFactory(
+	ctx context.Context,
+	rpc externalproviderpb.ExternalProviderBrokerClient,
+	registrationUID string,
+	grant *managed.SessionGrant,
+	advertisement managed.ConnectAdvertisement,
+	factory SessionBindingFactory,
+) error {
+	if grant != nil {
+		defer grant.Destroy()
+	}
+	if ctx == nil {
+		return fmt.Errorf("managed Substrate session context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if rpc == nil {
+		return fmt.Errorf("managed Substrate session client is required")
+	}
+	prepared, err := prepareSessionIdentity(registrationUID, grant, advertisement)
+	if err != nil {
+		return err
+	}
+	return connectSession(ctx, rpc, grant, prepared, factory)
+}
+
+func connectSession(
+	ctx context.Context,
+	rpc externalproviderpb.ExternalProviderBrokerClient,
+	grant *managed.SessionGrant,
+	prepared preparedSession,
+	factory SessionBindingFactory,
+) error {
 	credential, ok := grant.Credential()
 	if !ok {
 		return fmt.Errorf("managed Substrate session credential is required")
@@ -158,8 +239,17 @@ func runSession(
 		return sanitizedConnectError(err)
 	}
 	session := newLiveSession(sessionContext, cancel, stream, prepared)
-	defer session.shutdown()
-	return session.run()
+	shutdownBinding, runErr := session.run(factory)
+	session.shutdown()
+	if shutdownBinding != nil {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), sessionBindingCleanupTimeout)
+		cleanupErr := shutdownBinding(cleanupCtx)
+		cleanupCancel()
+		if cleanupErr != nil {
+			return errors.Join(runErr, ErrSessionCleanup)
+		}
+	}
+	return runErr
 }
 
 type preparedSession struct {
@@ -195,6 +285,21 @@ func prepareSessionAcceptors(
 	advertisement managed.ConnectAdvertisement,
 	acceptors SessionAcceptors,
 	requireActorIngress bool,
+) (preparedSession, error) {
+	prepared, err := prepareSessionIdentity(registrationUID, grant, advertisement)
+	if err != nil {
+		return preparedSession{}, err
+	}
+	if err := bindSessionAcceptors(&prepared, acceptors, requireActorIngress); err != nil {
+		return preparedSession{}, err
+	}
+	return prepared, nil
+}
+
+func prepareSessionIdentity(
+	registrationUID string,
+	grant *managed.SessionGrant,
+	advertisement managed.ConnectAdvertisement,
 ) (preparedSession, error) {
 	if !validExternalIdentity(registrationUID) {
 		return preparedSession{}, fmt.Errorf("managed Substrate registration UID is invalid")
@@ -249,35 +354,42 @@ func prepareSessionAcceptors(
 		}
 		slotSet[slot.SlotID] = struct{}{}
 	}
+	return preparedSession{
+		registrationUID: registrationUID,
+		policyDigest:    advertisement.PolicyDigest,
+		slots:           slots,
+		slotSet:         slotSet,
+	}, nil
+}
 
+func bindSessionAcceptors(prepared *preparedSession, acceptors SessionAcceptors, requireActorIngress bool) error {
+	if prepared == nil || len(prepared.slotSet) == 0 {
+		return fmt.Errorf("managed Substrate session identity is unavailable")
+	}
+	slotSet := prepared.slotSet
 	ownedExecution := make(map[string]ExecutionAcceptor, len(acceptors.ExecutionGRPC))
 	if len(acceptors.ExecutionGRPC) != len(slotSet) {
-		return preparedSession{}, fmt.Errorf("managed Substrate execution acceptors must exactly match advertised slots")
+		return fmt.Errorf("managed Substrate execution acceptors must exactly match advertised slots")
 	}
 	for slotID, acceptor := range acceptors.ExecutionGRPC {
 		if _, advertised := slotSet[slotID]; !advertised || acceptor == nil {
-			return preparedSession{}, fmt.Errorf("managed Substrate execution acceptors must exactly match advertised slots")
+			return fmt.Errorf("managed Substrate execution acceptors must exactly match advertised slots")
 		}
 		ownedExecution[slotID] = acceptor
 	}
 	ownedIngress := make(map[string]ActorIngressAcceptor, len(acceptors.ActorIngress))
 	if len(acceptors.ActorIngress) != len(slotSet) && (requireActorIngress || len(acceptors.ActorIngress) != 0) {
-		return preparedSession{}, fmt.Errorf("managed Substrate Actor ingress acceptors must exactly match advertised slots")
+		return fmt.Errorf("managed Substrate Actor ingress acceptors must exactly match advertised slots")
 	}
 	for slotID, acceptor := range acceptors.ActorIngress {
 		if _, advertised := slotSet[slotID]; !advertised || acceptor == nil {
-			return preparedSession{}, fmt.Errorf("managed Substrate Actor ingress acceptors must exactly match advertised slots")
+			return fmt.Errorf("managed Substrate Actor ingress acceptors must exactly match advertised slots")
 		}
 		ownedIngress[slotID] = acceptor
 	}
-	return preparedSession{
-		registrationUID:    registrationUID,
-		policyDigest:       advertisement.PolicyDigest,
-		slots:              slots,
-		slotSet:            slotSet,
-		executionAcceptors: ownedExecution,
-		ingressAcceptors:   ownedIngress,
-	}, nil
+	prepared.executionAcceptors = ownedExecution
+	prepared.ingressAcceptors = ownedIngress
+	return nil
 }
 
 func validExternalIdentity(value string) bool {
@@ -300,6 +412,7 @@ type liveSession struct {
 	senderDone chan struct{}
 	opMu       sync.Mutex
 	closeOnce  sync.Once
+	acceptors  sync.WaitGroup
 
 	stateMu        sync.Mutex
 	generation     uint64
@@ -328,7 +441,7 @@ func newLiveSession(
 	return session
 }
 
-func (session *liveSession) run() error {
+func (session *liveSession) run(factory SessionBindingFactory) (func(context.Context) error, error) {
 	helloSlots := make([]*externalproviderpb.ExternalSlot, len(session.config.slots))
 	for index, slot := range session.config.slots {
 		helloSlots[index] = &externalproviderpb.ExternalSlot{
@@ -346,27 +459,44 @@ func (session *liveSession) run() error {
 		}},
 	}
 	if proto.Size(hello) > maximumWireMessageBytes {
-		return fmt.Errorf("managed Substrate Connect Hello exceeds the wire limit")
+		return nil, fmt.Errorf("managed Substrate Connect Hello exceeds the wire limit")
 	}
 	if err := session.sendFrame(session.ctx, hello); err != nil {
-		return err
+		return nil, err
 	}
 
 	first, err := session.stream.Recv()
 	if err != nil {
-		return session.receiveError(err)
+		return nil, session.receiveError(err)
 	}
 	if err := session.acceptReady(first); err != nil {
-		return err
+		return nil, err
+	}
+	var shutdownBinding func(context.Context) error
+	if factory != nil {
+		session.stateMu.Lock()
+		generation := session.generation
+		session.stateMu.Unlock()
+		binding, err := factory(session.ctx, generation)
+		shutdownBinding = binding.Shutdown
+		if err != nil {
+			return shutdownBinding, ErrSessionBinding
+		}
+		if shutdownBinding == nil {
+			return nil, ErrSessionBinding
+		}
+		if err := bindSessionAcceptors(&session.config, binding.Acceptors, true); err != nil {
+			return shutdownBinding, err
+		}
 	}
 
 	for {
 		frame, err := session.stream.Recv()
 		if err != nil {
-			return session.receiveError(err)
+			return shutdownBinding, session.receiveError(err)
 		}
 		if err := session.applyServerFrame(frame); err != nil {
-			return err
+			return shutdownBinding, err
 		}
 	}
 }
@@ -535,11 +665,13 @@ func (session *liveSession) applyServerOpen(open *externalproviderpb.OpenChannel
 	}
 	channel.phase = executionChannelAccepted
 	session.stateMu.Unlock()
-	go invokeExecutionAcceptor(callbackContext, acceptor, connection)
+	session.acceptors.Add(1)
+	go invokeExecutionAcceptor(callbackContext, acceptor, connection, &session.acceptors)
 	return nil
 }
 
-func invokeExecutionAcceptor(ctx context.Context, acceptor ExecutionAcceptor, connection *executionConn) {
+func invokeExecutionAcceptor(ctx context.Context, acceptor ExecutionAcceptor, connection *executionConn, wait *sync.WaitGroup) {
+	defer wait.Done()
 	defer func() {
 		_ = recover()
 		_ = connection.Close()
@@ -809,6 +941,7 @@ func (session *liveSession) shutdown() {
 			connection.fail(ErrSessionClosed)
 		}
 		session.opMu.Unlock()
+		session.acceptors.Wait()
 		<-session.senderDone
 		_ = session.stream.CloseSend()
 	})
