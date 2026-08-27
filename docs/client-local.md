@@ -206,9 +206,10 @@ one short-lived session grant, and serves broker-opened `EXECUTION_GRPC`
 channels through a bounded, generation-fenced byte transport. The local Herder
 accepts only digest-pinned, command-free Codex/Claude workload specs with the
 two declarative kagent JSON values; snapshot operations are explicitly
-unsupported. `ACTOR_INGRESS` is still rejected until the corresponding
-provider-aware route from kagent is complete, so this slice deliberately does
-not expose a managed long-running CLI command yet.
+unsupported. The runtime controller now provides the exact activation-scoped
+dial needed by `ACTOR_INGRESS`, but the provider-session command wiring and
+provider-aware route from kagent remain separate integration work. This slice
+therefore does not expose a managed long-running CLI command yet.
 
 The internal managed runtime controller now provides the launcher boundary
 behind that Herder. It is bound to one advertised slot and one provider-session
@@ -219,7 +220,9 @@ an exited container is never reported as running. A start is not
 accepted until the fixed loopback `/readyz` endpoint succeeds within 30
 seconds and echoes the random per-launch nonce in
 `X-YourOwn-Chat-Readiness-Token`; an unrelated or stale loopback service cannot
-commit readiness. The generation value is the Broker Ready
+commit readiness. Every readiness TCP connection writes the mandatory managed
+transport preamble before HTTP bytes, so an unauthenticated caller cannot reach
+the readiness handler. The generation value is the Broker Ready
 `session_generation`, never a local process counter. The session adapter must
 construct the controller only after Broker Ready supplies that generation and
 call `Drain` before discarding it or advancing generations. An owner-only
@@ -260,14 +263,23 @@ The controller uses `docker container create` directly with a deterministic
 slot/generation name, ownership, activation, and readiness labels, the explicit
 `bridge` network, a random host-loopback-published readiness port, and exact
 CPU/memory flags. Only an effective local Unix-socket Docker daemon is accepted; ambient
-remote hosts and contexts fail before lifecycle mutation. Containers are
-non-root, read-only, capability-free, no-new-privileges, PID-bounded, and get
-only bounded tmpfs scratch paths.
+remote hosts and contexts fail before lifecycle mutation. Containers run as the
+non-root local owner UID/GID, are read-only, capability-free,
+no-new-privileges, PID-bounded, and get only bounded tmpfs scratch paths. A
+root-run controller is rejected rather than launching a root container.
 Workload volumes, host mounts, host networking, mutable tags, and cluster
-commands remain unsupported. The two declarative JSON values travel through a
-temporary owner-only env file, not Docker CLI argv, and that file is removed
-after create. Stop verifies labels and image before it stops or removes a
-container. Before create, the controller durably records an owner-only,
+commands remain unsupported. The exact config, Agent Card, and activation
+digest are written into one generation-scoped owner-only directory and mounted
+read-only at `/run/yourown-chat`. The transport nonce is written separately and
+mounted read-write at `/run/yourown-chat-secret`; the runtime consumes and
+unlinks it before readiness or provider startup. No managed value is supplied
+through `--env`, `--env-file`, Docker CLI environment, or container
+`Config.Env`. Recovery rejects legacy env-based containers and any extra,
+swapped, or wrong-read/write mount. Stop verifies labels, image, mounts, and
+tmpfs policy before it stops or removes a container. The transient input
+directories are removed only after definitive container removal and retained
+with the lease while an issued create remains uncertain. Before create, the
+controller durably records an owner-only,
 canonical launch lease containing the exact slot, Broker generation,
 activation, local policy digest, and unpredictable readiness nonce. A fresh
 controller never adopts an existing same-generation container from
@@ -276,11 +288,33 @@ the exact container identity, and the nonce held by the runtime. Generation
 replacement drains an exactly labelled stale container and its lease before
 creating the new one.
 
+`/run/yourown-chat-secret` is read-write so the runtime can consume and unlink
+the one-shot token, but Docker cannot revoke that bind after startup. The
+provider process shares the container UID and could therefore write unbounded
+data into the host-backed directory after consume. Post-removal cleanup
+quarantines the exact direct-child directories and recursively removes
+untrusted entries without following symlinks, which prevents cleanup self-DoS
+and external-target deletion, but it cannot prevent host-filesystem exhaustion
+while the container is running. This is a known P1 release blocker: managed
+Docker is trusted-runtime-only until the file contract is replaced by a bounded
+one-shot bootstrap channel that leaves no long-lived host-write capability.
+
 The cached owner-mapped image is also rejected if its Dockerfile declares any
 `VOLUME`, because that would create writable anonymous storage outside the
-bounded tmpfs policy. Building and certifying the release image's default
-ENTRYPOINT/CMD remains an image-pipeline integration responsibility; the
-cluster cannot override either through WorkloadSpec.
+bounded tmpfs policy. It must declare the exact image ABI label
+`dev.yourown-chat.managed-runtime-contract=v1`. The controller ignores the
+image's default command: it fixes `/usr/bin/tini` as the entrypoint and invokes
+`/usr/local/bin/client-local managed runtime serve --listen 0.0.0.0:8081
+--container` as a direct argv with no shell. Both the effective entrypoint and
+command are rechecked from container inspection before adoption or removal.
+
+The currently published Agent Host image is BYD-only: it builds
+`local-agent-host`, defaults to that binary, and does not contain the certified
+`client-local` managed-runtime ABI. It therefore lacks the contract label and
+is rejected before input, lease, or container mutation. Managed Docker remains
+release-blocked until a separate digest-pinned image is built, tested, labelled,
+and selected by the owner's exact `DockerConfig.Image` mapping. Neither the
+cluster nor `WorkloadSpec` can select or override this command contract.
 
 If the Docker CLI loses the result of an already-issued `create`, the
 controller retains the exact activation and Herder termination authority. It
@@ -302,32 +336,25 @@ in Docker is therefore a release-blocking integration gap until an
 owner-controlled, image-allowlisted mount policy is added; such mounts must
 never be accepted from `WorkloadSpec`.
 
-The Docker env file in this slice carries the two validated kagent JSON values
-and the readiness nonce. Although it never enters Docker CLI argv or the CLI
-process environment and container logging is disabled, Docker persists that
-payload in container `Config.Env`; this is not a release-safe instruction
-transport. The runtime-side activation fence additionally needs the exact
-activation identity. The integration slice must replace those payload env
-values with owner-only per-activation files on fixed read-only mounts (and make
-the runtime consume file-or-env during migration) before connecting managed
-Docker; it must not expose an operator-selected mount through `WorkloadSpec`.
-Likewise, the published 8081 listener is not considered connected or
-release-safe until the runtime preamble is mandatory for both readiness and
-A2A dials and unauthenticated connections are proven unable to reach HTTP or
-gRPC handlers; the response-only readiness echo in this slice is not request
-authentication for Docker's bridge network.
+The fixed input mounts are controller-owned implementation details; no path or
+mount option can arrive through `WorkloadSpec`. The published 8081 listener is
+protected before HTTP/h2c parsing by the same per-activation transport preamble
+used by readiness and A2A dials. Direct unauthenticated HTTP and gRPC traffic is
+rejected before a handler can observe it.
 
 Skills, MCP grants, plugins, and shared-agent declarations still fail closed in
 the local controller. They will be accepted only after their immutable artifact
 and authenticated relay materializers are connected; no placeholder files or
 fake capabilities are produced.
 
-The controller also does not implement `ACTOR_INGRESS` or an
-`ActorRuntimeDialer`. The next integration must publish the activation's exact
-loopback A2A endpoint (native configured host/port or Docker's resolved host
-mapping for container port 8081) as an activation-scoped lease. A dial already
-in progress must remain fenced to slot, Broker generation, activation digest,
-and launch nonce and must fail rather than reconnect to a replacement runtime.
+The controller implements `ActorRuntimeDialer` using the activation's exact
+loopback A2A endpoint: the owner-configured native host/port or Docker's resolved
+host mapping for container port 8081. Admission and post-dial checks fence slot,
+Broker generation, activation digest, endpoint, and nonce. It performs one TCP
+dial, writes the preamble, returns the original half-close-capable TCP
+connection, and never reconnects to a replacement runtime. Empty, starting,
+stopping, unhealthy, or draining slots fail without a network dial. Wiring this
+dialer into the final managed provider-session command remains integration work.
 
 ## What doctor proves
 

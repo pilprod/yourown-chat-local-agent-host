@@ -64,9 +64,10 @@ uses `--launcher native|docker` so launcher choice is not confused with
 authority. The legacy `agent-hostctl --mode native|docker` contract remains
 unchanged. `client-local managed` exposes a read-only `doctor` plus explicit,
 single-use `enroll` against the TLS-authenticated Substrate external-provider
-Broker. Its internal Connect/Herder transport is implemented, but no managed
-`run` command is exposed until provider-aware actor ingress and the local
-native/Docker controllers are wired end to end. Its single-registration plan
+Broker. Its internal Connect/Herder transport, native/Docker lifecycle
+controllers, and activation-scoped Actor runtime dialer are implemented, but no
+managed `run` command is exposed until those pieces and provider-aware Actor
+ingress are wired into one provider session. Its single-registration plan
 fails closed above 256 advertised slots;
 larger plans require explicit registration sharding rather than truncation. Its
 v3 owner config advertises runtime capacity, launcher policy, slot count,
@@ -465,6 +466,16 @@ Cloud Build writer, and the existing private GitHub connection. Publication is
 fail-closed until the release trigger explicitly sets
 `_CLAUDE_COMMERCIAL_TERMS_ACCEPTED=true` after the applicable Anthropic terms
 have been confirmed. Provider credentials are never embedded in the image.
+
+This release image is the BYD Agent Host image; it does not currently build the
+`client-local` binary or claim the managed-runtime image ABI. The managed Docker
+controller deliberately rejects it. A separately certified, digest-pinned
+image must contain `/usr/local/bin/client-local`, declare
+`dev.yourown-chat.managed-runtime-contract=v1`, and pass the fixed mounted-input
+and command-contract tests before managed Docker can be released. Even then,
+the current one-shot token contract leaves a long-lived writable host bind in
+the container; managed Docker remains trusted-runtime-only and release-blocked
+until a bounded bootstrap transport removes that write capability.
 
 ## Development
 

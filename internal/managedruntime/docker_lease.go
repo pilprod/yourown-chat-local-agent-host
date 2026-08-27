@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	dockerLeaseVersion      = "v2"
+	dockerLeaseVersion      = "v3"
 	dockerLeaseCreating     = "creating"
 	dockerLeaseCreated      = "created"
 	maximumDockerLeaseBytes = 8 << 10
@@ -35,6 +35,7 @@ type dockerLease struct {
 	Activation     string `json:"activation"`
 	Termination    string `json:"termination"`
 	Policy         string `json:"policy"`
+	InputContract  string `json:"inputContract"`
 	ReadinessToken string `json:"readinessToken"`
 	ContainerID    string `json:"containerId,omitempty"`
 }
@@ -44,7 +45,7 @@ func newDockerLease(config Config, activation managedherder.Activation, token st
 		Version: dockerLeaseVersion, State: dockerLeaseCreating,
 		SlotID: config.SlotID, Generation: config.Generation,
 		Image: activation.Image, Activation: activation.Digest(), Termination: activation.TerminationDigest(),
-		Policy: policyDigest(config), ReadinessToken: token,
+		Policy: policyDigest(config), InputContract: dockerInputContractVersion, ReadinessToken: token,
 	}
 }
 
@@ -133,7 +134,7 @@ func (launcher *dockerLauncher) loadDockerLeaseGeneration(generation uint64) (*d
 
 func verifyDockerLeaseStructure(lease dockerLease, config Config) error {
 	if lease.Version != dockerLeaseVersion || lease.SlotID != config.SlotID || lease.Generation != config.Generation ||
-		lease.Image != config.Docker.Image || !pinnedImagePattern.MatchString(lease.Image) || lease.Policy != policyDigest(config) || !stringsHasDigest(lease.Activation) || !stringsHasDigest(lease.Termination) ||
+		lease.Image != config.Docker.Image || !pinnedImagePattern.MatchString(lease.Image) || lease.Policy != policyDigest(config) || lease.InputContract != dockerInputContractVersion || !stringsHasDigest(lease.Activation) || !stringsHasDigest(lease.Termination) ||
 		!readinessTokenPattern.MatchString(lease.ReadinessToken) {
 		return fmt.Errorf("managed Docker lease does not match the exact slot activation")
 	}
@@ -184,7 +185,7 @@ func readPrivateDockerLease(path string) ([]byte, error) {
 
 func (launcher *dockerLauncher) writeDockerLease(lease dockerLease) error {
 	if lease.Version != dockerLeaseVersion || lease.SlotID != launcher.config.SlotID || lease.Generation != launcher.config.Generation ||
-		lease.Image != launcher.config.Docker.Image || !pinnedImagePattern.MatchString(lease.Image) || lease.Policy != policyDigest(launcher.config) || !readinessTokenPattern.MatchString(lease.ReadinessToken) ||
+		lease.Image != launcher.config.Docker.Image || !pinnedImagePattern.MatchString(lease.Image) || lease.Policy != policyDigest(launcher.config) || lease.InputContract != dockerInputContractVersion || !readinessTokenPattern.MatchString(lease.ReadinessToken) ||
 		!stringsHasDigest(lease.Activation) || !stringsHasDigest(lease.Termination) {
 		return fmt.Errorf("write managed Docker lease: invalid identity")
 	}

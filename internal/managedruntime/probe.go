@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedtransport"
 )
 
 const (
@@ -19,34 +21,19 @@ const (
 // LoopbackHTTPProbe probes only controller-validated loopback URLs. It does
 // not use environment proxies or follow redirects.
 type LoopbackHTTPProbe struct {
-	client *http.Client
+	dialContext func(context.Context, string, string) (net.Conn, error)
 }
 
 // NewLoopbackHTTPProbe returns the production readiness probe.
 func NewLoopbackHTTPProbe() *LoopbackHTTPProbe {
-	transport := &http.Transport{
-		Proxy:                 nil,
-		DialContext:           (&net.Dialer{Timeout: probeRequestTimeout}).DialContext,
-		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          2,
-		MaxIdleConnsPerHost:   1,
-		IdleConnTimeout:       5 * time.Second,
-		ResponseHeaderTimeout: probeRequestTimeout,
-	}
-	return &LoopbackHTTPProbe{client: &http.Client{
-		Transport: transport,
-		Timeout:   probeRequestTimeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}}
+	return &LoopbackHTTPProbe{dialContext: (&net.Dialer{Timeout: probeRequestTimeout}).DialContext}
 }
 
 // Wait polls until /readyz returns a 2xx response carrying the exact per-launch
 // readiness nonce or the caller's bounded context expires. Response bodies are
 // discarded through a small cap.
 func (probe *LoopbackHTTPProbe) Wait(ctx context.Context, expectation ReadinessExpectation) error {
-	if probe == nil || probe.client == nil {
+	if probe == nil || probe.dialContext == nil {
 		return fmt.Errorf("managed runtime readiness probe is unavailable")
 	}
 	if err := validateReadinessURL(expectation.Endpoint); err != nil {
@@ -55,6 +42,36 @@ func (probe *LoopbackHTTPProbe) Wait(ctx context.Context, expectation ReadinessE
 	if !readinessTokenPattern.MatchString(expectation.Token) {
 		return fmt.Errorf("managed runtime readiness token is invalid")
 	}
+	// A Transport is scoped to one activation token. It must never reuse an
+	// authenticated idle connection for a later activation.
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: func(dialCtx context.Context, network, address string) (net.Conn, error) {
+			connection, err := probe.dialContext(dialCtx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			if connection == nil {
+				return nil, managedtransport.ErrPreambleWrite
+			}
+			if err := managedtransport.WritePreamble(dialCtx, connection, expectation.Token); err != nil {
+				_ = connection.Close()
+				return nil, err
+			}
+			return connection, nil
+		},
+		ForceAttemptHTTP2:     false,
+		DisableKeepAlives:     true,
+		ResponseHeaderTimeout: probeRequestTimeout,
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   probeRequestTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	ticker := time.NewTicker(probeInterval)
 	defer ticker.Stop()
 	for {
@@ -62,7 +79,7 @@ func (probe *LoopbackHTTPProbe) Wait(ctx context.Context, expectation ReadinessE
 		if err != nil {
 			return fmt.Errorf("construct managed runtime readiness request: %w", err)
 		}
-		response, requestErr := probe.client.Do(request)
+		response, requestErr := client.Do(request)
 		if requestErr == nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maximumProbeBody))
 			_ = response.Body.Close()

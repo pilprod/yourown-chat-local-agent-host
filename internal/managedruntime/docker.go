@@ -2,7 +2,6 @@ package managedruntime
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -22,11 +21,16 @@ import (
 	"time"
 
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedherder"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimeinput"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
 )
 
 const (
-	dockerSandboxPolicyVersion = "v1"
+	dockerSandboxPolicyVersion = "v3"
+	dockerImageContractLabel   = "dev.yourown-chat.managed-runtime-contract"
+	dockerImageContractVersion = "v1"
+	dockerRuntimeEntrypoint    = "/usr/bin/tini"
+	dockerRuntimeBinary        = "/usr/local/bin/client-local"
 	managedLabel               = "dev.yourown-chat.managed"
 	slotLabel                  = "dev.yourown-chat.slot"
 	generationLabel            = "dev.yourown-chat.generation"
@@ -35,9 +39,15 @@ const (
 	readinessLabel             = "dev.yourown-chat.readiness-sha256"
 	readinessContainer         = "8081/tcp"
 	readinessEnvName           = "YOUROWN_CHAT_READINESS_TOKEN"
-	readinessEnvFormat         = `{{range .Config.Env}}{{if eq (index (split . "=") 0) "YOUROWN_CHAT_READINESS_TOKEN"}}{{println .}}{{end}}{{end}}`
 	uncertainCreateReconcile   = 500 * time.Millisecond
 )
+
+func dockerRuntimeCommand() []string {
+	return []string{
+		"--", dockerRuntimeBinary, "managed", "runtime", "serve",
+		"--listen", "0.0.0.0:8081", "--container",
+	}
+}
 
 var containerIDPattern = regexp.MustCompile(`^[a-f0-9]{12,64}$`)
 
@@ -55,6 +65,7 @@ type dockerLauncher struct {
 	config   Config
 	executor runner.Executor
 	probe    ReadinessProbe
+	identity func() (string, string, error)
 }
 
 type dockerInstance struct {
@@ -62,6 +73,7 @@ type dockerInstance struct {
 	activation      managedherder.Activation
 	name            string
 	readinessToken  string
+	endpoint        string
 	createdHere     bool
 	uncertainCreate bool
 
@@ -71,15 +83,30 @@ type dockerInstance struct {
 }
 
 type containerInfo struct {
-	id     string
-	image  string
-	state  string
-	labels map[string]string
+	id          string
+	image       string
+	state       string
+	labels      map[string]string
+	environment []string
+	mounts      []containerMount
+	tmpfs       map[string]string
+	entrypoint  []string
+	command     []string
+}
+
+type containerMount struct {
+	Type        string `json:"Type"`
+	Source      string `json:"Source"`
+	Destination string `json:"Destination"`
+	RW          bool   `json:"RW"`
 }
 
 func (launcher *dockerLauncher) Start(ctx context.Context, activation managedherder.Activation) (runtimeInstance, error) {
 	if err := validateSlotFilesystem(launcher.config); err != nil {
 		return nil, err
+	}
+	if _, _, err := launcher.currentIdentity(); err != nil {
+		return nil, fmt.Errorf("resolve managed Docker runtime identity: %w", err)
 	}
 	if err := launcher.verifyLocalDaemon(ctx); err != nil {
 		return nil, err
@@ -108,13 +135,7 @@ func (launcher *dockerLauncher) Start(ctx context.Context, activation managedher
 		if lease.State == dockerLeaseCreated && lease.ContainerID != existing.id {
 			return nil, fmt.Errorf("existing managed Docker container does not match the durable local launch lease")
 		}
-		readinessToken, err = launcher.containerReadinessToken(ctx, existing.id)
-		if err != nil {
-			return nil, err
-		}
-		if readinessToken != lease.ReadinessToken {
-			return nil, fmt.Errorf("existing managed Docker container readiness does not match the durable local launch lease")
-		}
+		readinessToken = lease.ReadinessToken
 		if err := launcher.verifyContainer(*existing, activation, readinessToken); err != nil {
 			return nil, err
 		}
@@ -136,11 +157,16 @@ func (launcher *dockerLauncher) Start(ctx context.Context, activation managedher
 					readinessToken: lease.ReadinessToken, uncertainCreate: true,
 				}, ErrLifecycleUnknown
 			}
+			if err := launcher.cleanupDockerInput(launcher.config.Generation); err != nil {
+				return nil, err
+			}
 			if err := launcher.removeDockerLease(launcher.config.Generation); err != nil {
 				return nil, err
 			}
+		} else if err := launcher.cleanupDockerInput(launcher.config.Generation); err != nil {
+			return nil, err
 		}
-		if err := launcher.verifyLocalImage(ctx, activation.Image); err != nil {
+		if err := launcher.verifyLocalImage(ctx, activation); err != nil {
 			return nil, err
 		}
 		readinessToken, err = newReadinessToken()
@@ -148,10 +174,15 @@ func (launcher *dockerLauncher) Start(ctx context.Context, activation managedher
 			return nil, err
 		}
 		lease := newDockerLease(launcher.config, activation, readinessToken)
-		if err := launcher.writeDockerLease(lease); err != nil {
+		paths, err := launcher.prepareDockerInput(activation, readinessToken, true, true)
+		if err != nil {
 			return nil, err
 		}
-		created, err := launcher.createContainer(ctx, name, activation, readinessToken)
+		if err := launcher.writeDockerLease(lease); err != nil {
+			cleanupErr := launcher.cleanupDockerInput(launcher.config.Generation)
+			return nil, errors.Join(err, cleanupErr)
+		}
+		created, err := launcher.createContainer(ctx, name, activation, readinessToken, paths)
 		if err != nil {
 			uncertain := &dockerInstance{
 				launcher: launcher, activation: activation, name: name,
@@ -167,21 +198,25 @@ func (launcher *dockerLauncher) Start(ctx context.Context, activation managedher
 			if verifyErr := launcher.verifyContainer(*reconciled, activation, ""); verifyErr != nil {
 				return uncertain, fmt.Errorf("%w; reconcile create ownership: %v", err, verifyErr)
 			}
-			reconciledToken, tokenErr := launcher.containerReadinessToken(ctx, reconciled.id)
-			if tokenErr != nil {
-				return uncertain, fmt.Errorf("%w; reconcile create readiness: %v", err, tokenErr)
-			}
-			if reconciledToken != readinessToken {
-				return uncertain, fmt.Errorf("%w; reconcile create found a concurrent launch lease", err)
-			}
-			if verifyErr := launcher.verifyContainer(*reconciled, activation, reconciledToken); verifyErr != nil {
+			if verifyErr := launcher.verifyContainer(*reconciled, activation, readinessToken); verifyErr != nil {
 				return uncertain, fmt.Errorf("%w; reconcile create readiness ownership: %v", err, verifyErr)
 			}
-			readinessToken = reconciledToken
 			existing = reconciled
 		} else {
 			createdHere = true
-			existing = &containerInfo{id: created, image: activation.Image, state: "created", labels: launcher.labels(activation, readinessToken)}
+			existing, err = launcher.inspectContainer(ctx, created)
+			if err != nil {
+				return &dockerInstance{
+					launcher: launcher, activation: activation, name: name,
+					readinessToken: readinessToken, createdHere: true, uncertainCreate: true,
+				}, err
+			}
+			if err := launcher.verifyContainer(*existing, activation, readinessToken); err != nil {
+				return &dockerInstance{
+					launcher: launcher, activation: activation, name: name,
+					readinessToken: readinessToken, createdHere: true, uncertainCreate: true,
+				}, err
+			}
 		}
 		lease.State = dockerLeaseCreated
 		lease.ContainerID = existing.id
@@ -196,6 +231,10 @@ func (launcher *dockerLauncher) Start(ctx context.Context, activation managedher
 	instance := &dockerInstance{
 		launcher: launcher, activation: activation, name: name,
 		readinessToken: readinessToken, createdHere: createdHere,
+	}
+	requireToken := existing.state == "created" || existing.state == "exited"
+	if _, err := launcher.prepareDockerInput(activation, readinessToken, requireToken, false); err != nil {
+		return instance, err
 	}
 	switch existing.state {
 	case "created", "exited":
@@ -217,6 +256,10 @@ func (launcher *dockerLauncher) Start(ctx context.Context, activation managedher
 	if err := launcher.probe.Wait(readyCtx, ReadinessExpectation{Endpoint: endpoint, Token: readinessToken}); err != nil {
 		return failedDockerStart(instance, fmt.Errorf("managed Docker runtime readiness failed: %w", err))
 	}
+	if err := launcher.verifyDockerInput(activation, readinessToken, false); err != nil {
+		return failedDockerStart(instance, err)
+	}
+	instance.endpoint = endpoint
 	return instance, nil
 }
 
@@ -253,12 +296,18 @@ func (launcher *dockerLauncher) RecoverStop(ctx context.Context, activation mana
 		if lease.State == dockerLeaseCreating {
 			return ErrLifecycleUnknown
 		}
+		if err := launcher.cleanupDockerInput(launcher.config.Generation); err != nil {
+			return err
+		}
 		return launcher.removeDockerLease(launcher.config.Generation)
 	}
 	if err := launcher.verifyRecoveredContainer(ctx, *container, activation, *lease); err != nil {
 		return err
 	}
 	if err := launcher.stopRecoveredContainer(ctx, name, activation, *lease, lease.State == dockerLeaseCreating); err != nil {
+		return err
+	}
+	if err := launcher.cleanupDockerInput(launcher.config.Generation); err != nil {
 		return err
 	}
 	return launcher.removeDockerLease(launcher.config.Generation)
@@ -287,7 +336,8 @@ func (launcher *dockerLauncher) reconcileContainerAfterCreateError(ctx context.C
 	}
 }
 
-func (launcher *dockerLauncher) verifyLocalImage(ctx context.Context, image string) error {
+func (launcher *dockerLauncher) verifyLocalImage(ctx context.Context, activation managedherder.Activation) error {
+	image := activation.Image
 	result, err := launcher.run(ctx, "image", "inspect", "--format", "{{json .RepoDigests}}", image)
 	if err != nil {
 		return fmt.Errorf("inspect digest-pinned managed Docker image: %w", err)
@@ -316,6 +366,31 @@ func (launcher *dockerLauncher) verifyLocalImage(ctx context.Context, image stri
 	}
 	if len(volumes) != 0 {
 		return fmt.Errorf("managed Docker image declares unsupported writable volumes")
+	}
+	environmentResult, err := launcher.run(ctx, "image", "inspect", "--format", "{{json .Config.Env}}", image)
+	if err != nil {
+		return fmt.Errorf("inspect managed Docker image environment: %w", err)
+	}
+	var environment []string
+	if err := json.Unmarshal([]byte(strings.TrimSpace(environmentResult.Stdout)), &environment); err != nil {
+		return fmt.Errorf("inspect managed Docker image environment: invalid environment")
+	}
+	if err := rejectManagedContainerEnvironment(environment); err != nil {
+		return fmt.Errorf("managed Docker image environment is incompatible with fixed input: %w", err)
+	}
+	if err := rejectManagedContainerPayload(environment, activation, ""); err != nil {
+		return fmt.Errorf("managed Docker image environment is incompatible with the exact activation: %w", err)
+	}
+	labelsResult, err := launcher.run(ctx, "image", "inspect", "--format", "{{json .Config.Labels}}", image)
+	if err != nil {
+		return fmt.Errorf("inspect managed Docker image contract: %w", err)
+	}
+	var labels map[string]string
+	if err := json.Unmarshal([]byte(strings.TrimSpace(labelsResult.Stdout)), &labels); err != nil {
+		return fmt.Errorf("inspect managed Docker image contract: invalid labels")
+	}
+	if labels[dockerImageContractLabel] != dockerImageContractVersion {
+		return fmt.Errorf("managed Docker image does not declare the required runtime contract")
 	}
 	return nil
 }
@@ -348,12 +423,15 @@ func validateLocalDockerEndpoint(endpoint string) error {
 	return nil
 }
 
-func (launcher *dockerLauncher) createContainer(ctx context.Context, name string, activation managedherder.Activation, readinessToken string) (string, error) {
-	environmentFile, err := writeDockerEnvironmentFile(launcher.config.SlotDirectory, activation, readinessToken)
-	if err != nil {
+func (launcher *dockerLauncher) createContainer(ctx context.Context, name string, activation managedherder.Activation, readinessToken string, paths dockerInputPaths) (string, error) {
+	if err := validateDockerInputPaths(launcher.config, launcher.config.Generation, paths); err != nil {
 		return "", err
 	}
-
+	uid, gid, err := launcher.currentIdentity()
+	if err != nil {
+		return "", fmt.Errorf("resolve managed Docker runtime identity: %w", err)
+	}
+	tmpfs := dockerTmpfsPolicyForIdentity(uid, gid)
 	arguments := []string{"container", "create", "--name", name}
 	labels := launcher.labels(activation, readinessToken)
 	for _, key := range []string{managedLabel, slotLabel, generationLabel, activationLabel, policyLabel, readinessLabel} {
@@ -362,16 +440,18 @@ func (launcher *dockerLauncher) createContainer(ctx context.Context, name string
 	arguments = append(arguments,
 		"--pull", "never",
 		"--log-driver", "none",
+		"--entrypoint", dockerRuntimeEntrypoint,
 		"--read-only",
-		"--user", "1000:1000",
+		"--user", uid+":"+gid,
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges:true",
 		"--pids-limit", "1024",
-		"--tmpfs", "/tmp:rw,nosuid,nodev,size=536870912,uid=1000,gid=1000,mode=1777",
-		"--tmpfs", "/home/agent/.cache:rw,nosuid,nodev,size=268435456,uid=1000,gid=1000,mode=0700",
+		"--tmpfs", "/tmp:"+tmpfs["/tmp"],
+		"--tmpfs", "/home/agent/.cache:"+tmpfs["/home/agent/.cache"],
 		"--network", launcher.config.Docker.Network,
 		"--publish", "127.0.0.1::8081",
-		"--env-file", environmentFile,
+		"--mount", "type=bind,source="+paths.public+",destination="+managedruntimeinput.ContainerDirectory+",readonly",
+		"--mount", "type=bind,source="+paths.secret+",destination="+managedruntimeinput.ContainerSecretDirectory,
 	)
 	if activation.CPUMillis > 0 {
 		arguments = append(arguments, "--cpus", formatCPUs(activation.CPUMillis))
@@ -381,16 +461,10 @@ func (launcher *dockerLauncher) createContainer(ctx context.Context, name string
 		arguments = append(arguments, "--memory", memory, "--memory-swap", memory)
 	}
 	arguments = append(arguments, activation.Image)
+	arguments = append(arguments, dockerRuntimeCommand()...)
 	result, err := launcher.run(ctx, arguments...)
-	removeErr := os.Remove(environmentFile)
 	if err != nil {
-		if removeErr != nil {
-			return "", fmt.Errorf("create managed Docker container and remove its temporary environment: %w", errors.Join(err, removeErr))
-		}
 		return "", fmt.Errorf("create managed Docker container: %w", err)
-	}
-	if removeErr != nil {
-		return "", fmt.Errorf("remove temporary managed Docker environment file: %w", removeErr)
 	}
 	containerID := strings.TrimSpace(result.Stdout)
 	if !containerIDPattern.MatchString(containerID) {
@@ -431,7 +505,71 @@ func (launcher *dockerLauncher) inspectContainer(ctx context.Context, id string)
 	if err != nil {
 		return nil, fmt.Errorf("inspect managed Docker container state: %w", err)
 	}
-	return &containerInfo{id: id, labels: labels, image: strings.TrimSpace(imageResult.Stdout), state: strings.TrimSpace(stateResult.Stdout)}, nil
+	environmentResult, err := launcher.run(ctx, "container", "inspect", "--format", "{{json .Config.Env}}", id)
+	if err != nil {
+		return nil, fmt.Errorf("inspect managed Docker container environment: %w", err)
+	}
+	var environment []string
+	if err := json.Unmarshal([]byte(strings.TrimSpace(environmentResult.Stdout)), &environment); err != nil {
+		return nil, fmt.Errorf("inspect managed Docker container environment: invalid environment")
+	}
+	if err := rejectManagedContainerEnvironment(environment); err != nil {
+		return nil, err
+	}
+	mountsResult, err := launcher.run(ctx, "container", "inspect", "--format", "{{json .Mounts}}", id)
+	if err != nil {
+		return nil, fmt.Errorf("inspect managed Docker container mounts: %w", err)
+	}
+	var mounts []containerMount
+	if err := json.Unmarshal([]byte(strings.TrimSpace(mountsResult.Stdout)), &mounts); err != nil {
+		return nil, fmt.Errorf("inspect managed Docker container mounts: invalid mounts")
+	}
+	tmpfsResult, err := launcher.run(ctx, "container", "inspect", "--format", "{{json .HostConfig.Tmpfs}}", id)
+	if err != nil {
+		return nil, fmt.Errorf("inspect managed Docker container tmpfs policy: %w", err)
+	}
+	tmpfs := map[string]string{}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(tmpfsResult.Stdout)), &tmpfs); err != nil {
+		return nil, fmt.Errorf("inspect managed Docker container tmpfs policy: invalid policy")
+	}
+	entrypointResult, err := launcher.run(ctx, "container", "inspect", "--format", "{{json .Config.Entrypoint}}", id)
+	if err != nil {
+		return nil, fmt.Errorf("inspect managed Docker container entrypoint: %w", err)
+	}
+	var entrypoint []string
+	if err := json.Unmarshal([]byte(strings.TrimSpace(entrypointResult.Stdout)), &entrypoint); err != nil {
+		return nil, fmt.Errorf("inspect managed Docker container entrypoint: invalid entrypoint")
+	}
+	commandResult, err := launcher.run(ctx, "container", "inspect", "--format", "{{json .Config.Cmd}}", id)
+	if err != nil {
+		return nil, fmt.Errorf("inspect managed Docker container command: %w", err)
+	}
+	var command []string
+	if err := json.Unmarshal([]byte(strings.TrimSpace(commandResult.Stdout)), &command); err != nil {
+		return nil, fmt.Errorf("inspect managed Docker container command: invalid command")
+	}
+	return &containerInfo{
+		id: id, labels: labels, image: strings.TrimSpace(imageResult.Stdout), state: strings.TrimSpace(stateResult.Stdout),
+		environment: slices.Clone(environment), mounts: slices.Clone(mounts), tmpfs: tmpfs,
+		entrypoint: slices.Clone(entrypoint), command: slices.Clone(command),
+	}, nil
+}
+
+func rejectManagedContainerEnvironment(environment []string) error {
+	forbidden := map[string]struct{}{
+		"KAGENT_CONFIG_JSON": {}, "KAGENT_AGENT_CARD_JSON": {},
+		"YOUROWN_CHAT_MANAGED_ACTIVATION": {}, readinessEnvName: {},
+	}
+	for _, entry := range environment {
+		name, _, ok := strings.Cut(entry, "=")
+		if !ok || name == "" {
+			return fmt.Errorf("existing managed Docker container environment is invalid")
+		}
+		if _, blocked := forbidden[name]; blocked {
+			return fmt.Errorf("existing managed Docker container contains forbidden managed environment")
+		}
+	}
+	return nil
 }
 
 func (launcher *dockerLauncher) inspectContainerLabels(ctx context.Context, id string) (map[string]string, error) {
@@ -510,6 +648,9 @@ func (launcher *dockerLauncher) drainStaleGenerationContainers(ctx context.Conte
 		if err := launcher.stopLeasedContainer(ctx, containerNameFor(launcher.config.SlotID, generation), *lease, lease.State == dockerLeaseCreating); err != nil {
 			return err
 		}
+		if err := launcher.cleanupDockerInput(generation); err != nil {
+			return err
+		}
 		if err := launcher.removeDockerLease(generation); err != nil {
 			return err
 		}
@@ -538,6 +679,9 @@ func (launcher *dockerLauncher) drainStaleGenerationContainers(ctx context.Conte
 		if lease.State == dockerLeaseCreating {
 			return ErrLifecycleUnknown
 		}
+		if err := launcher.cleanupDockerInput(generation); err != nil {
+			return err
+		}
 		if err := launcher.removeDockerLease(generation); err != nil {
 			return err
 		}
@@ -561,7 +705,13 @@ func (launcher *dockerLauncher) verifyContainer(container containerInfo, activat
 	if readinessToken != "" && readinessDigest != readinessTokenDigest(readinessToken) {
 		return fmt.Errorf("existing managed Docker container readiness ownership does not match")
 	}
-	return nil
+	if err := rejectManagedContainerPayload(container.environment, activation, readinessToken); err != nil {
+		return err
+	}
+	if err := verifyContainerCommand(container); err != nil {
+		return err
+	}
+	return launcher.verifyContainerMounts(container, launcher.config.Generation)
 }
 
 func (launcher *dockerLauncher) verifyRecoveredContainer(ctx context.Context, container containerInfo, activation managedherder.Activation, lease dockerLease) error {
@@ -571,7 +721,7 @@ func (launcher *dockerLauncher) verifyRecoveredContainer(ctx context.Context, co
 	return launcher.verifyLeaseContainer(ctx, container, lease)
 }
 
-func (launcher *dockerLauncher) verifyLeaseContainer(ctx context.Context, container containerInfo, lease dockerLease) error {
+func (launcher *dockerLauncher) verifyLeaseContainer(_ context.Context, container containerInfo, lease dockerLease) error {
 	if container.image != lease.Image {
 		return fmt.Errorf("existing managed Docker container image does not match the durable local launch lease")
 	}
@@ -590,30 +740,128 @@ func (launcher *dockerLauncher) verifyLeaseContainer(ctx context.Context, contai
 			return fmt.Errorf("existing managed Docker container ownership does not match the recovery lease")
 		}
 	}
-	token, err := launcher.containerReadinessToken(ctx, container.id)
-	if err != nil {
+	if err := rejectManagedEnvironmentValues(container.environment, lease.Activation, lease.ReadinessToken); err != nil {
 		return err
 	}
-	if token != lease.ReadinessToken {
-		return fmt.Errorf("existing managed Docker container readiness does not match the recovery lease")
+	if err := verifyContainerCommand(container); err != nil {
+		return err
+	}
+	return launcher.verifyContainerMounts(container, lease.Generation)
+}
+
+func verifyContainerCommand(container containerInfo) error {
+	if !slices.Equal(container.entrypoint, []string{dockerRuntimeEntrypoint}) || !slices.Equal(container.command, dockerRuntimeCommand()) {
+		return fmt.Errorf("existing managed Docker container command does not match the fixed runtime contract")
 	}
 	return nil
 }
 
-func (launcher *dockerLauncher) containerReadinessToken(ctx context.Context, id string) (string, error) {
-	result, err := launcher.run(ctx, "container", "inspect", "--format", readinessEnvFormat, id)
+func rejectManagedContainerPayload(environment []string, activation managedherder.Activation, token string) error {
+	values := []string{string(activation.ConfigJSON), string(activation.AgentCardJSON), activation.Digest()}
+	if token != "" {
+		values = append(values, token)
+	}
+	return rejectManagedEnvironmentValues(environment, values...)
+}
+
+func rejectManagedEnvironmentValues(environment []string, values ...string) error {
+	for _, entry := range environment {
+		for _, value := range values {
+			if value != "" && strings.Contains(entry, value) {
+				return fmt.Errorf("existing managed Docker container environment contains managed activation data")
+			}
+		}
+	}
+	return nil
+}
+
+func (launcher *dockerLauncher) verifyContainerMounts(container containerInfo, generation uint64) error {
+	paths := inputPaths(launcher.config, generation)
+	if err := validateDockerInputPaths(launcher.config, generation, paths); err != nil {
+		return err
+	}
+	want := map[string]containerMount{
+		managedruntimeinput.ContainerDirectory: {
+			Type: "bind", Source: paths.public, Destination: managedruntimeinput.ContainerDirectory, RW: false,
+		},
+		managedruntimeinput.ContainerSecretDirectory: {
+			Type: "bind", Source: paths.secret, Destination: managedruntimeinput.ContainerSecretDirectory, RW: true,
+		},
+	}
+	uid, gid, err := launcher.currentIdentity()
 	if err != nil {
-		return "", fmt.Errorf("inspect managed Docker readiness token: %w", err)
+		return fmt.Errorf("resolve managed Docker runtime identity: %w", err)
 	}
-	lines := strings.Split(strings.TrimSpace(result.Stdout), "\n")
-	if len(lines) != 1 {
-		return "", fmt.Errorf("inspect managed Docker readiness token: ambiguous token")
+	wantTmpfs := dockerTmpfsPolicyForIdentity(uid, gid)
+	if len(container.tmpfs) != len(wantTmpfs) {
+		return fmt.Errorf("existing managed Docker container has an invalid tmpfs policy")
 	}
-	name, token, ok := strings.Cut(strings.TrimSpace(lines[0]), "=")
-	if !ok || name != readinessEnvName || !readinessTokenPattern.MatchString(token) {
-		return "", fmt.Errorf("inspect managed Docker readiness token: invalid token")
+	for destination, options := range wantTmpfs {
+		if container.tmpfs[destination] != options {
+			return fmt.Errorf("existing managed Docker container has an invalid tmpfs policy")
+		}
 	}
-	return token, nil
+	seen := make(map[string]struct{}, len(container.mounts))
+	bindCount := 0
+	tmpfsCount := 0
+	for _, mount := range container.mounts {
+		if mount.Type == "tmpfs" {
+			if _, ok := wantTmpfs[mount.Destination]; !ok || mount.Source != "" || !mount.RW {
+				return fmt.Errorf("existing managed Docker container has an invalid tmpfs mount")
+			}
+			if _, duplicate := seen["tmpfs:"+mount.Destination]; duplicate {
+				return fmt.Errorf("existing managed Docker container has a duplicate tmpfs mount")
+			}
+			seen["tmpfs:"+mount.Destination] = struct{}{}
+			tmpfsCount++
+			continue
+		}
+		expected, ok := want[mount.Destination]
+		if !ok || mount != expected {
+			return fmt.Errorf("existing managed Docker container mount policy does not match the exact slot generation")
+		}
+		if _, duplicate := seen[mount.Destination]; duplicate {
+			return fmt.Errorf("existing managed Docker container has a duplicate managed mount")
+		}
+		seen[mount.Destination] = struct{}{}
+		bindCount++
+	}
+	if bindCount != len(want) {
+		return fmt.Errorf("existing managed Docker container has an invalid bind mount set")
+	}
+	if tmpfsCount != 0 && tmpfsCount != len(wantTmpfs) {
+		return fmt.Errorf("existing managed Docker container has an incomplete tmpfs mount set")
+	}
+	return nil
+}
+
+func dockerTmpfsPolicy() (map[string]string, error) {
+	uid, gid, err := currentUserDockerIdentity()
+	if err != nil {
+		return nil, fmt.Errorf("resolve managed Docker runtime identity: %w", err)
+	}
+	return dockerTmpfsPolicyForIdentity(uid, gid), nil
+}
+
+func dockerTmpfsPolicyForIdentity(uid, gid string) map[string]string {
+	return map[string]string{
+		"/tmp":               "rw,nosuid,nodev,size=536870912,uid=" + uid + ",gid=" + gid + ",mode=1777",
+		"/home/agent/.cache": "rw,nosuid,nodev,size=268435456,uid=" + uid + ",gid=" + gid + ",mode=0700",
+	}
+}
+
+func (launcher *dockerLauncher) currentIdentity() (string, string, error) {
+	if launcher.identity != nil {
+		return launcher.identity()
+	}
+	return currentUserDockerIdentity()
+}
+
+func dockerIdentity(uid, gid int) (string, string, error) {
+	if uid <= 0 || gid < 0 {
+		return "", "", fmt.Errorf("current user identity is unavailable or is root")
+	}
+	return strconv.Itoa(uid), strconv.Itoa(gid), nil
 }
 
 func (launcher *dockerLauncher) readinessEndpoint(ctx context.Context, id string) (string, error) {
@@ -685,39 +933,6 @@ func dockerEnvironment() []string {
 	return environment
 }
 
-func writeDockerEnvironmentFile(directory string, activation managedherder.Activation, readinessToken string) (path string, err error) {
-	if bytes.IndexAny(activation.ConfigJSON, "\x00\r\n") >= 0 || bytes.IndexAny(activation.AgentCardJSON, "\x00\r\n") >= 0 {
-		return "", fmt.Errorf("managed Docker environment contains an invalid line character")
-	}
-	if !readinessTokenPattern.MatchString(readinessToken) {
-		return "", fmt.Errorf("managed Docker readiness token is invalid")
-	}
-	file, err := os.CreateTemp(directory, ".managed-runtime-env-")
-	if err != nil {
-		return "", fmt.Errorf("create managed Docker environment file: %w", err)
-	}
-	path = file.Name()
-	defer func() {
-		closeErr := file.Close()
-		if err == nil && closeErr != nil {
-			err = fmt.Errorf("close managed Docker environment file: %w", closeErr)
-		}
-		if err != nil {
-			_ = os.Remove(path)
-		}
-	}()
-	if err = file.Chmod(0o600); err != nil {
-		return "", fmt.Errorf("secure managed Docker environment file: %w", err)
-	}
-	if _, err = fmt.Fprintf(file, "KAGENT_CONFIG_JSON=%s\nKAGENT_AGENT_CARD_JSON=%s\n%s=%s\n", activation.ConfigJSON, activation.AgentCardJSON, readinessEnvName, readinessToken); err != nil {
-		return "", fmt.Errorf("write managed Docker environment file: %w", err)
-	}
-	if err = file.Sync(); err != nil {
-		return "", fmt.Errorf("sync managed Docker environment file: %w", err)
-	}
-	return path, nil
-}
-
 func formatCPUs(millis int64) string {
 	whole := millis / 1000
 	fraction := millis % 1000
@@ -748,6 +963,9 @@ func (instance *dockerInstance) Stop(ctx context.Context) error {
 	}
 	instance.err = instance.launcher.stopContainer(ctx, instance.name, instance.activation, requiredToken, requirePresent)
 	if instance.err == nil {
+		instance.err = instance.launcher.cleanupDockerInput(instance.launcher.config.Generation)
+	}
+	if instance.err == nil {
 		instance.err = instance.launcher.removeDockerLease(instance.launcher.config.Generation)
 	}
 	if instance.err == nil {
@@ -777,12 +995,22 @@ func (instance *dockerInstance) Check(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if endpoint != instance.endpoint {
+		return fmt.Errorf("managed Docker runtime endpoint changed after activation")
+	}
 	readyCtx, cancel := readinessContext(ctx)
 	defer cancel()
 	if err := instance.launcher.probe.Wait(readyCtx, ReadinessExpectation{Endpoint: endpoint, Token: instance.readinessToken}); err != nil {
 		return fmt.Errorf("managed Docker runtime readiness recheck failed: %w", err)
 	}
 	return nil
+}
+
+func (instance *dockerInstance) Route() runtimeRoute {
+	return runtimeRoute{
+		slotID: instance.launcher.config.SlotID, generation: instance.launcher.config.Generation,
+		activation: instance.activation.Digest(), endpoint: instance.endpoint, token: instance.readinessToken,
+	}
 }
 
 func (launcher *dockerLauncher) stopContainer(parent context.Context, name string, activation managedherder.Activation, readinessToken string, requirePresent bool) error {
@@ -863,6 +1091,9 @@ func (instance *dockerInstance) cleanup() error {
 	if err := instance.launcher.cleanupContainer(instance.name, instance.activation, instance.readinessToken); err != nil {
 		return err
 	}
+	if err := instance.launcher.cleanupDockerInput(instance.launcher.config.Generation); err != nil {
+		return err
+	}
 	return instance.launcher.removeDockerLease(instance.launcher.config.Generation)
 }
 
@@ -875,3 +1106,4 @@ func (launcher *dockerLauncher) cleanupContainer(name string, activation managed
 var _ launcher = (*dockerLauncher)(nil)
 var _ runtimeInstance = (*dockerInstance)(nil)
 var _ healthRuntime = (*dockerInstance)(nil)
+var _ routedRuntime = (*dockerInstance)(nil)

@@ -27,8 +27,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedherder"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedtransport"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/substrateclient"
 )
 
 const (
@@ -37,19 +39,21 @@ const (
 	readinessTimeout        = 30 * time.Second
 	defaultStopTimeout      = 30 * time.Second
 	maximumStopTimeout      = 5 * time.Minute
+	actorRuntimeDialTimeout = 5 * time.Second
 )
 
 var (
-	slotIDPattern         = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
-	pinnedImagePattern    = regexp.MustCompile(`^[^\s@]+@sha256:[0-9a-f]{64}$`)
-	modelEffortPattern    = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
-	objectNamePattern     = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$`)
-	readinessTokenPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	ErrSlotBusy           = errors.New("managed runtime slot is busy with another activation")
-	ErrActivation         = errors.New("managed runtime activation does not match the active slot")
-	ErrLifecycleUnknown   = managedherder.ErrRuntimeLifecycleUnknown
-	ErrControllerDraining = errors.New("managed runtime controller is permanently draining")
-	ErrUnsupportedInput   = errors.New("managed runtime declarative input is not materialized locally")
+	slotIDPattern              = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	pinnedImagePattern         = regexp.MustCompile(`^[^\s@]+@sha256:[0-9a-f]{64}$`)
+	modelEffortPattern         = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+	objectNamePattern          = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$`)
+	readinessTokenPattern      = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	ErrSlotBusy                = errors.New("managed runtime slot is busy with another activation")
+	ErrActivation              = errors.New("managed runtime activation does not match the active slot")
+	ErrLifecycleUnknown        = managedherder.ErrRuntimeLifecycleUnknown
+	ErrControllerDraining      = errors.New("managed runtime controller is permanently draining")
+	ErrUnsupportedInput        = errors.New("managed runtime declarative input is not materialized locally")
+	ErrActorRuntimeUnavailable = errors.New("managed Actor runtime is unavailable")
 )
 
 // Config is one local-owner slot policy. It contains no cluster desired state
@@ -114,6 +118,18 @@ type runtimeInstance interface {
 	Stop(context.Context) error
 }
 
+type runtimeRoute struct {
+	slotID     string
+	generation uint64
+	activation string
+	endpoint   string
+	token      string
+}
+
+type routedRuntime interface {
+	Route() runtimeRoute
+}
+
 type completionRuntime interface {
 	Completion() <-chan struct{}
 }
@@ -157,11 +173,12 @@ type SlotController struct {
 	config   Config
 	launcher launcher
 
-	mu        sync.Mutex
-	operation *operation
-	active    *activeRuntime
-	draining  bool
-	slotLock  *slotLifecycleLock
+	mu          sync.Mutex
+	operation   *operation
+	active      *activeRuntime
+	draining    bool
+	slotLock    *slotLifecycleLock
+	dialContext func(context.Context, string, string) (net.Conn, error)
 }
 
 // NewSlotController validates local owner policy and constructs the selected
@@ -192,7 +209,99 @@ func NewSlotController(config Config, executor runner.Executor, probe ReadinessP
 	if err != nil {
 		return nil, err
 	}
-	return &SlotController{config: canonical, launcher: selected, slotLock: lock}, nil
+	return &SlotController{
+		config: canonical, launcher: selected, slotLock: lock,
+		dialContext: (&net.Dialer{Timeout: actorRuntimeDialTimeout}).DialContext,
+	}, nil
+}
+
+// DialActorRuntime opens one activation-scoped connection to the exact active
+// runtime. It never retries or follows a replacement activation. The transport
+// token is written before any A2A bytes and the raw TCP connection is returned
+// so the ingress proxy retains CloseWrite half-close semantics.
+func (controller *SlotController) DialActorRuntime(ctx context.Context, slotID string) (net.Conn, error) {
+	if controller == nil || ctx == nil || slotID != controller.config.SlotID {
+		return nil, ErrActorRuntimeUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	controller.mu.Lock()
+	if controller.draining || controller.slotLock == nil || controller.operation != nil || controller.active == nil || controller.active.stopErr != nil {
+		controller.mu.Unlock()
+		return nil, ErrActorRuntimeUnavailable
+	}
+	active := controller.active
+	routed, ok := active.instance.(routedRuntime)
+	if !ok {
+		controller.mu.Unlock()
+		return nil, ErrActorRuntimeUnavailable
+	}
+	route := routed.Route()
+	if !validRuntimeRoute(controller.config, active.key, route) {
+		controller.mu.Unlock()
+		return nil, ErrActorRuntimeUnavailable
+	}
+	address, err := runtimeRouteAddress(route.endpoint)
+	if err != nil {
+		controller.mu.Unlock()
+		return nil, ErrActorRuntimeUnavailable
+	}
+	dial := controller.dialContext
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: actorRuntimeDialTimeout}).DialContext
+	}
+	controller.mu.Unlock()
+
+	connection, err := dial(ctx, "tcp", address)
+	if err != nil || connection == nil {
+		if connection != nil {
+			_ = connection.Close()
+		}
+		if contextErr := ctx.Err(); contextErr != nil {
+			return nil, contextErr
+		}
+		return nil, ErrActorRuntimeUnavailable
+	}
+	if _, ok := connection.(interface{ CloseWrite() error }); !ok {
+		_ = connection.Close()
+		return nil, ErrActorRuntimeUnavailable
+	}
+	if err := managedtransport.WritePreamble(ctx, connection, route.token); err != nil {
+		_ = connection.Close()
+		if contextErr := ctx.Err(); contextErr != nil {
+			return nil, contextErr
+		}
+		return nil, ErrActorRuntimeUnavailable
+	}
+
+	controller.mu.Lock()
+	postRoute := routed.Route()
+	valid := !controller.draining && controller.slotLock != nil && controller.operation == nil && controller.active == active &&
+		active.stopErr == nil && validRuntimeRoute(controller.config, active.key, postRoute) && postRoute == route
+	controller.mu.Unlock()
+	if !valid {
+		_ = connection.Close()
+		return nil, ErrActorRuntimeUnavailable
+	}
+	return connection, nil
+}
+
+func validRuntimeRoute(config Config, activeKey string, route runtimeRoute) bool {
+	return route.slotID == config.SlotID && route.generation == config.Generation && route.activation == activeKey &&
+		readinessTokenPattern.MatchString(route.token) && validateReadinessURL(route.endpoint) == nil
+}
+
+func runtimeRouteAddress(endpoint string) (string, error) {
+	if err := validateReadinessURL(endpoint); err != nil {
+		return "", err
+	}
+	parsed, err := url.Parse(endpoint)
+	if err != nil {
+		return "", err
+	}
+	return parsed.Host, nil
 }
 
 // Start launches one exact activation. An exact retry joins or reuses the
@@ -570,6 +679,9 @@ func canonicalConfig(config Config) (Config, error) {
 		if config.Workspace != "" {
 			return Config{}, fmt.Errorf("Docker managed runtime cannot accept an unmounted workspace")
 		}
+		if strings.ContainsAny(config.SlotDirectory, ",\r\n") {
+			return Config{}, fmt.Errorf("Docker managed runtime slot directory cannot be represented by the fixed mount contract")
+		}
 		if !pinnedImagePattern.MatchString(config.Docker.Image) {
 			return Config{}, fmt.Errorf("Docker managed runtime owner image must be digest-pinned")
 		}
@@ -895,18 +1007,23 @@ func activationTerminationDigest(activation managedherder.Activation) (string, e
 
 func policyDigest(config Config) string {
 	raw, _ := json.Marshal(struct {
-		PolicyVersion    string               `json:"policyVersion"`
-		SlotID           string               `json:"slotId"`
-		Generation       uint64               `json:"generation"`
-		Runtime          materialize.Provider `json:"runtime"`
-		Launcher         runner.Mode          `json:"launcher"`
-		DockerCommand    string               `json:"dockerCommand,omitempty"`
-		DockerImage      string               `json:"dockerImage,omitempty"`
-		Network          string               `json:"network,omitempty"`
-		StopTimeoutNanos int64                `json:"stopTimeoutNanos,omitempty"`
+		PolicyVersion     string               `json:"policyVersion"`
+		SlotID            string               `json:"slotId"`
+		Generation        uint64               `json:"generation"`
+		Runtime           materialize.Provider `json:"runtime"`
+		Launcher          runner.Mode          `json:"launcher"`
+		DockerCommand     string               `json:"dockerCommand,omitempty"`
+		DockerImage       string               `json:"dockerImage,omitempty"`
+		Network           string               `json:"network,omitempty"`
+		StopTimeoutNanos  int64                `json:"stopTimeoutNanos,omitempty"`
+		DockerInput       string               `json:"dockerInput,omitempty"`
+		DockerImageABI    string               `json:"dockerImageAbi,omitempty"`
+		DockerEntrypoint  string               `json:"dockerEntrypoint,omitempty"`
+		DockerRuntimeArgv []string             `json:"dockerRuntimeArgv,omitempty"`
 	}{
 		dockerSandboxPolicyVersion, config.SlotID, config.Generation, config.Runtime, config.Launcher,
-		config.Docker.Executable, config.Docker.Image, config.Docker.Network, config.Docker.StopTimeout.Nanoseconds(),
+		config.Docker.Executable, config.Docker.Image, config.Docker.Network, config.Docker.StopTimeout.Nanoseconds(), dockerInputContractVersion,
+		dockerImageContractVersion, dockerRuntimeEntrypoint, dockerRuntimeCommand(),
 	})
 	digest := sha256.Sum256(raw)
 	return "sha256:" + hex.EncodeToString(digest[:])
@@ -936,3 +1053,4 @@ func stopContext(parent context.Context, timeout time.Duration) (context.Context
 }
 
 var _ managedherder.RuntimeController = (*SlotController)(nil)
+var _ substrateclient.ActorRuntimeDialer = (*SlotController)(nil)

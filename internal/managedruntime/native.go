@@ -35,6 +35,7 @@ type nativeInstance struct {
 	complete    sync.Once
 	probe       ReadinessProbe
 	expectation ReadinessExpectation
+	route       runtimeRoute
 
 	mu      sync.Mutex
 	stopped bool
@@ -82,6 +83,10 @@ func (launcher *nativeLauncher) Start(ctx context.Context, activation managedher
 		process: process, stopTimeout: launcher.config.Native.StopTimeout,
 		completion: make(chan struct{}), probe: launcher.probe,
 		expectation: ReadinessExpectation{Endpoint: launcher.config.Native.ReadinessURL, Token: readinessToken},
+		route: runtimeRoute{
+			slotID: launcher.config.SlotID, generation: launcher.config.Generation,
+			activation: activation.Digest(), endpoint: launcher.config.Native.ReadinessURL, token: readinessToken,
+		},
 	}
 	go instance.observeExit()
 	readyCtx, cancel := readinessContext(ctx)
@@ -157,6 +162,8 @@ func (instance *nativeInstance) Stop(ctx context.Context) error {
 
 func (instance *nativeInstance) Completion() <-chan struct{} { return instance.completion }
 
+func (instance *nativeInstance) Route() runtimeRoute { return instance.route }
+
 func (instance *nativeInstance) Check(ctx context.Context) error {
 	select {
 	case <-instance.process.Done():
@@ -229,3 +236,4 @@ var _ launcher = (*nativeLauncher)(nil)
 var _ runtimeInstance = (*nativeInstance)(nil)
 var _ completionRuntime = (*nativeInstance)(nil)
 var _ healthRuntime = (*nativeInstance)(nil)
+var _ routedRuntime = (*nativeInstance)(nil)
