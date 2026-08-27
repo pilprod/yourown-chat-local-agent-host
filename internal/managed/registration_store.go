@@ -38,6 +38,11 @@ var registrationUIDPattern = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9._~-]{
 // registration state. Stale atomic-write files are never treated as state.
 var ErrRegistrationNotFound = errors.New("managed registration state not found")
 
+// ErrRegistrationExists reports that a create-only registration publish found
+// an existing active state or revocation tombstone. Callers must make an
+// explicit recovery or deletion decision rather than replacing it implicitly.
+var ErrRegistrationExists = errors.New("managed registration state already exists")
+
 // RegistrationState is the local durable identity of one managed node.
 //
 // Refresh credentials are deliberately kept in an unexported byte slice. Use
@@ -190,6 +195,29 @@ func (store *RegistrationStore) Load() (RegistrationState, error) {
 	return loadRegistrationState(root)
 }
 
+// Create atomically publishes a new active registration and fails closed when
+// an active state or revocation tombstone already exists. Under the documented
+// single-process ownership contract, it never replaces an existing primary
+// state. It persists neither enrollment credentials nor short-lived session
+// tokens.
+func (store *RegistrationStore) Create(state *RegistrationState) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	if err := validateRegistrationState(state, false); err != nil {
+		return err
+	}
+	root, rootInfo, err := store.openRoot()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := requireRegistrationAbsent(root); err != nil {
+		return err
+	}
+	return store.persist(root, rootInfo, state, false, true)
+}
+
 // Store atomically creates or replaces the active registration state. It
 // persists neither enrollment credentials nor short-lived session tokens.
 func (store *RegistrationStore) Store(state *RegistrationState) error {
@@ -204,7 +232,7 @@ func (store *RegistrationStore) Store(state *RegistrationState) error {
 		return err
 	}
 	defer root.Close()
-	return store.persist(root, rootInfo, state, false)
+	return store.persist(root, rootInfo, state, false, false)
 }
 
 // Revoke atomically replaces an active registration with a tombstone that
@@ -227,7 +255,7 @@ func (store *RegistrationStore) Revoke() error {
 		return nil
 	}
 	state.Destroy()
-	return store.persist(root, rootInfo, &state, true)
+	return store.persist(root, rootInfo, &state, true, false)
 }
 
 // Delete removes the primary state and any owner-private temporary files left
@@ -268,16 +296,18 @@ func (store *RegistrationStore) Delete() error {
 	return nil
 }
 
-func (store *RegistrationStore) persist(root *os.Root, rootInfo os.FileInfo, state *RegistrationState, allowRevoked bool) error {
+func (store *RegistrationStore) persist(root *os.Root, rootInfo os.FileInfo, state *RegistrationState, allowRevoked, createOnly bool) error {
 	if err := validateRegistrationState(state, allowRevoked); err != nil {
 		return err
 	}
-	if info, err := root.Lstat(registrationStateFileName); err == nil {
-		if err := validateRegistrationFileInfo(info, "managed registration state"); err != nil {
+	if createOnly {
+		if err := requireRegistrationAbsent(root); err != nil {
 			return err
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("inspect managed registration state: %w", err)
+	} else {
+		if err := inspectRegistrationTarget(root); err != nil {
+			return err
+		}
 	}
 
 	payload, err := encodeRegistrationState(state)
@@ -327,12 +357,14 @@ func (store *RegistrationStore) persist(root *os.Root, rootInfo os.FileInfo, sta
 	if !os.SameFile(writtenInfo, temporaryInfo) || writtenInfo.Size() != temporaryInfo.Size() || writtenInfo.Mode() != temporaryInfo.Mode() {
 		return fmt.Errorf("managed registration temporary file changed before publish")
 	}
-	if info, err := root.Lstat(registrationStateFileName); err == nil {
-		if err := validateRegistrationFileInfo(info, "managed registration state"); err != nil {
+	if createOnly {
+		if err := requireRegistrationAbsent(root); err != nil {
 			return err
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("inspect managed registration state: %w", err)
+	} else {
+		if err := inspectRegistrationTarget(root); err != nil {
+			return err
+		}
 	}
 	if err := root.Rename(temporaryName, registrationStateFileName); err != nil {
 		return fmt.Errorf("publish managed registration state: %w", err)
@@ -346,6 +378,31 @@ func (store *RegistrationStore) persist(root *os.Root, rootInfo os.FileInfo, sta
 		return fmt.Errorf("managed registration state changed while it was published")
 	}
 	return syncRegistrationRoot(store.root, rootInfo)
+}
+
+func requireRegistrationAbsent(root *os.Root) error {
+	info, err := root.Lstat(registrationStateFileName)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect managed registration state: %w", err)
+	}
+	if err := validateRegistrationFileInfo(info, "managed registration state"); err != nil {
+		return err
+	}
+	return ErrRegistrationExists
+}
+
+func inspectRegistrationTarget(root *os.Root) error {
+	info, err := root.Lstat(registrationStateFileName)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect managed registration state: %w", err)
+	}
+	return validateRegistrationFileInfo(info, "managed registration state")
 }
 
 func (store *RegistrationStore) openRoot() (*os.Root, os.FileInfo, error) {
@@ -575,8 +632,8 @@ func validateRegistrationState(state *RegistrationState, allowRevoked bool) erro
 	if state == nil {
 		return fmt.Errorf("managed registration state is required")
 	}
-	if len(state.RegistrationUID) == 0 || len(state.RegistrationUID) > maxRegistrationIDBytes || !registrationUIDPattern.MatchString(state.RegistrationUID) {
-		return fmt.Errorf("managed registration UID must be 1-%d ASCII letters, digits, '.', '_', '~', or '-' and start and end with a letter or digit", maxRegistrationIDBytes)
+	if err := validateRegistrationUID(state.RegistrationUID); err != nil {
+		return err
 	}
 	if _, err := transport.ParseClusterID(state.ClusterProfileID); err != nil {
 		return fmt.Errorf("managed cluster profile ID: %w", err)
@@ -595,21 +652,25 @@ func validateRegistrationState(state *RegistrationState, allowRevoked bool) erro
 }
 
 func validateRefreshCredentialBytes(credential []byte) error {
+	return validateCanonicalCredentialBytes("managed refresh credential", credential)
+}
+
+func validateCanonicalCredentialBytes(label string, credential []byte) error {
 	if len(credential) == 0 || len(credential) > maxRefreshCredentialBytes {
-		return fmt.Errorf("managed refresh credential must contain between 1 and %d canonical unpadded base64url bytes", maxRefreshCredentialBytes)
+		return fmt.Errorf("%s must contain between 1 and %d canonical unpadded base64url bytes", label, maxRefreshCredentialBytes)
 	}
 	for _, character := range credential {
 		if (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z') ||
 			(character >= '0' && character <= '9') || character == '-' || character == '_' {
 			continue
 		}
-		return fmt.Errorf("managed refresh credential must contain canonical unpadded base64url bytes")
+		return fmt.Errorf("%s must contain canonical unpadded base64url bytes", label)
 	}
 	decoded := make([]byte, base64.RawURLEncoding.DecodedLen(len(credential)))
 	written, err := base64.RawURLEncoding.Strict().Decode(decoded, credential)
 	if err != nil || written == 0 {
 		zeroSecret(decoded)
-		return fmt.Errorf("managed refresh credential must contain canonical unpadded base64url bytes")
+		return fmt.Errorf("%s must contain canonical unpadded base64url bytes", label)
 	}
 	decoded = decoded[:written]
 	canonical := make([]byte, base64.RawURLEncoding.EncodedLen(len(decoded)))
@@ -618,7 +679,14 @@ func validateRefreshCredentialBytes(credential []byte) error {
 	zeroSecret(canonical)
 	zeroSecret(decoded)
 	if !valid {
-		return fmt.Errorf("managed refresh credential must contain canonical unpadded base64url bytes")
+		return fmt.Errorf("%s must contain canonical unpadded base64url bytes", label)
+	}
+	return nil
+}
+
+func validateRegistrationUID(registrationUID string) error {
+	if len(registrationUID) == 0 || len(registrationUID) > maxRegistrationIDBytes || !registrationUIDPattern.MatchString(registrationUID) {
+		return fmt.Errorf("managed registration UID must be 1-%d ASCII letters, digits, '.', '_', '~', or '-' and start and end with a letter or digit", maxRegistrationIDBytes)
 	}
 	return nil
 }
