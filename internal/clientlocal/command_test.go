@@ -15,6 +15,7 @@ import (
 
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/bydctl"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managed"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedprepare"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimepolicy"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
@@ -62,6 +63,7 @@ func TestBYDDoesNotRequireOrAutoDetectManagedAuthority(t *testing.T) {
 	deps.BuildManagedPlan = nil
 	deps.LoadManagedRuntimePolicy = nil
 	deps.BindManagedRuntimePolicy = nil
+	deps.PrepareManaged = nil
 	deps.LoadEnrollmentCredential = nil
 	deps.EnrollManaged = nil
 	deps.ConnectManaged = nil
@@ -77,6 +79,92 @@ func TestBYDDoesNotRequireOrAutoDetectManagedAuthority(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "runner valid: launcher=native") || strings.Contains(stdout.String(), "managed") {
 		t.Fatalf("BYD authority changed by managed ambient state: %q", stdout.String())
+	}
+}
+
+func TestManagedPrepareBuildsExactOwnerPlanAndPolicyWithoutBYDOrClusterInputs(t *testing.T) {
+	directory := t.TempDir()
+	configPath := filepath.Join(directory, "managed.json")
+	runtimePolicyPath := filepath.Join(directory, "runtime-policy.json")
+	capacityRoot := filepath.Join(directory, "capacity")
+	providerRoot := filepath.Join(directory, "provider-homes", "codex")
+	writeOwnerJSON(t, configPath, managed.Config{
+		Version: managed.ConfigVersionV3,
+		Capacities: []managed.Capacity{{
+			ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative,
+			SlotProfileID: "codex-native", Slots: 2, Root: capacityRoot,
+		}},
+	})
+	writeOwnerJSON(t, runtimePolicyPath, map[string]any{
+		"version": "v1",
+		"capacities": []any{map[string]any{
+			"id": "codex", "launcher": "native",
+			"image":        "registry.example/client-local@sha256:" + strings.Repeat("a", 64),
+			"providerHome": providerRoot, "stopTimeoutSeconds": 30,
+			"native": map[string]any{
+				"runtimeExecutable": "/opt/yourown-chat/client-local", "providerExecutable": "/opt/codex/codex",
+				"fixedArgs": []string{"managed", "runtime", "serve"}, "readinessPortBase": 18080,
+			},
+		}},
+	})
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
+	deps := testDependencies(directory, stdout, stderr)
+	deps.BYD = bydctl.Dependencies{}
+	called := false
+	deps.PrepareManaged = func(ctx context.Context, plan managed.Plan, policy managedruntimepolicy.Policy) (managedprepare.Result, error) {
+		called = true
+		bound, err := managedruntimepolicy.Bind(policy, plan)
+		if err != nil {
+			return managedprepare.Result{}, err
+		}
+		if ctx == nil || plan.Capacities != 1 || len(plan.Slots) != 2 || len(bound.Slots) != 2 {
+			t.Fatalf("managed prepare delegation = plan %#v bound %#v", plan, bound)
+		}
+		if plan.Slots[0].SlotDirectory != filepath.Join(capacityRoot, "slots", "codex-0000") ||
+			bound.Slots[0].ProviderHome != filepath.Join(providerRoot, "codex-0000") {
+			t.Fatalf("managed prepare changed owner paths: plan=%#v bound=%#v", plan.Slots[0], bound.Slots[0])
+		}
+		return managedprepare.Result{Capacities: 1, Slots: 2, Directories: 11}, nil
+	}
+
+	if err := Execute(context.Background(), []string{
+		"managed", "prepare", "--config", configPath, "--runtime-policy", runtimePolicyPath,
+	}, deps); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("managed prepare dependency was not called")
+	}
+	want := "managed local directories prepared: capacities=1 advertised-slots=2 directories=11\n"
+	if stdout.String() != want {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), want)
+	}
+	for _, private := range []string{directory, capacityRoot, providerRoot, configPath, runtimePolicyPath} {
+		if strings.Contains(stdout.String(), private) {
+			t.Fatalf("managed prepare stdout exposes private path %q: %q", private, stdout.String())
+		}
+	}
+}
+
+func TestManagedPrepareRequiresOnlyExplicitOwnerInputsAndRejectsPathOverrides(t *testing.T) {
+	for _, test := range []struct {
+		arguments []string
+		want      string
+	}{
+		{arguments: []string{"managed", "prepare"}, want: "--config is required"},
+		{arguments: []string{"managed", "prepare", "--config", "/owner/config"}, want: "--runtime-policy is required"},
+		{arguments: []string{"managed", "prepare", "--workspace", "/cluster/value"}, want: "flag provided but not defined: -workspace"},
+		{arguments: []string{"managed", "prepare", "--provider-home", "/cluster/value"}, want: "flag provided but not defined: -provider-home"},
+		{arguments: []string{"managed", "prepare", "--cluster-profile", "/owner/profile"}, want: "flag provided but not defined: -cluster-profile"},
+		{arguments: []string{"managed", "prepare", "--launcher", "native"}, want: "flag provided but not defined: -launcher"},
+	} {
+		stdout := &bytes.Buffer{}
+		stderr := &bytes.Buffer{}
+		err := Execute(context.Background(), test.arguments, testDependencies(t.TempDir(), stdout, stderr))
+		if !errors.Is(err, ErrUsage) || !strings.Contains(err.Error(), test.want) {
+			t.Fatalf("Execute(%v) error = %v, want %q", test.arguments, err, test.want)
+		}
 	}
 }
 
@@ -391,6 +479,7 @@ func TestHelpDescribesAuthorityModesAndExplicitEnrollment(t *testing.T) {
 	want := "Usage:\n" +
 		"  client-local byd <doctor|run> [flags]\n" +
 		"  client-local managed doctor --config <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path>\n" +
+		"  client-local managed prepare --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path>\n" +
 		"  client-local managed enroll --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory> --enrollment-token-file <absolute-owner-only-path>\n" +
 		"  client-local managed connect --config <absolute-owner-only-path> --runtime-policy <absolute-owner-only-path> --cluster-profile <absolute-owner-only-path> --state-root <absolute-private-directory>\n" +
 		"  client-local managed runtime serve --listen <loopback-ip:port> [--container]\n"
@@ -419,6 +508,9 @@ func testDependencies(workingDirectory string, stdout, stderr *bytes.Buffer) Dep
 		BuildManagedPlan:         managed.BuildPlan,
 		LoadManagedRuntimePolicy: managedruntimepolicy.Load,
 		BindManagedRuntimePolicy: managedruntimepolicy.Bind,
+		PrepareManaged: func(context.Context, managed.Plan, managedruntimepolicy.Policy) (managedprepare.Result, error) {
+			return managedprepare.Result{}, errors.New("unexpected managed prepare")
+		},
 		LoadEnrollmentCredential: func(string) (*managed.EphemeralCredential, error) {
 			return nil, errors.New("unexpected enrollment credential load")
 		},

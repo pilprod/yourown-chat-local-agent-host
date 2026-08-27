@@ -36,7 +36,7 @@ client-local byd run \
 Runner validation, process behavior, environment allowlisting, and output are
 shared with `agent-hostctl`; only the launcher flag and its label differ.
 
-## Managed doctor, enrollment, and connection surfaces
+## Managed doctor, prepare, enrollment, and connection surfaces
 
 Validate the local capacity and trusted cluster profile without contacting the
 cluster:
@@ -46,6 +46,38 @@ client-local managed doctor \
   --config /absolute/private/path/managed.json \
   --cluster-profile /absolute/private/path/cluster.json
 ```
+
+Materialize the local directory layout only after the device owner explicitly
+selects both local documents:
+
+```bash
+client-local managed prepare \
+  --config /absolute/private/path/managed.json \
+  --runtime-policy /absolute/private/path/runtime-policy.json
+```
+
+Prepare authoritatively binds the exact config plan to runtime-policy v1 before
+filesystem access. It creates or validates each capacity root, `slots` and
+`workspaces` root, per-slot directory and `slot/home`, per-slot workspace,
+provider-home base, and derived per-slot provider home. Newly created
+directories use mode `0700`. Existing private targets must already be
+current-owner mode `0700`; an existing workspace may additionally expose read
+or execute access, but must grant owner `rwx` and must not be group/world
+writable. Every path component is opened without following symlinks. Existing
+ancestors must be owned by the current user or root and cannot be group/world
+writable unless protected by the sticky bit. Distinct owner paths that resolve
+to one filesystem directory identity are rejected rather than sharing a slot or
+provider boundary on an aliased filesystem.
+
+The operation is idempotent and uses descriptor-relative traversal plus a final
+identity and permission recheck. It never enumerates, reads, copies, validates,
+or authenticates provider credentials already present below a provider home. It
+does not load a ClusterProfile, receive desired state, probe executables, start a
+runtime, enroll, or contact the Broker. `doctor`, `enroll`, and `connect` do not
+invoke it implicitly. If a later path fails validation or the process is
+interrupted, already-created safe directories remain; prepare performs no
+rollback, deletion, chmod, or replacement, and a corrected invocation can be
+retried.
 
 Enroll once with a single-use credential supplied only through an owner-only
 file:
@@ -207,17 +239,13 @@ That schema reserves owner authority without making Docker available through
 production `managed connect`; the native-only binder rejects it until the
 release blockers below are resolved.
 
-`providerHome` is a base directory, not a shared login directory. Binding
-appends the deterministic slot ID, so the example derives
+`providerHome` is a base directory, not a shared login directory. Binding and
+the explicit prepare command append the deterministic slot ID, so the example derives
 `/absolute/private/path/provider-homes/codex/codex-native-0000`, then
-`codex-native-0001`, and so on. Create and authenticate every slot separately
-before allowing it to run:
+`codex-native-0001`, and so on. After prepare succeeds, authenticate every slot
+separately before allowing it to run:
 
 ```bash
-install -d -m 700 \
-  /absolute/private/path/provider-homes/codex \
-  /absolute/private/path/provider-homes/codex/codex-native-0000
-
 CODEX_HOME=/absolute/private/path/provider-homes/codex/codex-native-0000 \
   /absolute/path/to/codex login --device-auth
 ```
@@ -226,10 +254,6 @@ For a Claude capacity, use its separately derived directory and the owner-pinned
 Claude executable:
 
 ```bash
-install -d -m 700 \
-  /absolute/private/path/provider-homes/claude \
-  /absolute/private/path/provider-homes/claude/claude-native-0000
-
 CLAUDE_CONFIG_DIR=/absolute/private/path/provider-homes/claude/claude-native-0000 \
   /absolute/path/to/claude auth login
 ```
@@ -501,9 +525,10 @@ acceptor for every advertised native slot.
 It does **not** load or bind runtime-policy v1, create the configured capacity
 root, receive or materialize cluster desired state, select or probe an
 executable, check Codex/Claude login, start native or Docker launchers, contact
-the Broker or kagent, or claim cluster/runtime readiness. `managed connect` is a
-separate, implemented command that performs those native session operations;
-there is no managed `run` or `scale` command. Neither command by itself proves a
+the Broker or kagent, or claim cluster/runtime readiness. Explicit `managed
+prepare` performs only the owner-bound directory operation described above, and
+`managed connect` separately performs native session operations; there is no
+managed `run` or `scale` command. None of these commands by itself proves a
 cluster end-to-end deployment.
 
 Doctor prints only the cluster profile ID and revision plus capacity and slot

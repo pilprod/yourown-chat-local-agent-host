@@ -17,6 +17,7 @@ import (
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managed"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedbinding"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedconnect"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedprepare"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntime"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimeapp"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimepolicy"
@@ -56,6 +57,7 @@ func productionDependencies() clientlocal.Dependencies {
 		BuildManagedPlan:         managed.BuildPlan,
 		LoadManagedRuntimePolicy: managedruntimepolicy.Load,
 		BindManagedRuntimePolicy: managedruntimepolicy.Bind,
+		PrepareManaged:           managedprepare.Prepare,
 		LoadEnrollmentCredential: managed.LoadEnrollmentCredential,
 		RunManagedRuntime:        managedruntimeapp.Execute,
 		EnrollManaged:            enrollManaged,

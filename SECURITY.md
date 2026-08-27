@@ -68,6 +68,13 @@ disclosure timeline with the reporter.
   doctor` reads and plans only: it does not
   receive cluster desired state, materialize slots, validate provider login,
   launch a runtime, enroll a node, or contact a cluster.
+- Run `client-local managed prepare` only as an explicit device-owner action.
+  It binds the owner config and runtime policy before creating owner-private
+  slot, workspace, and provider-home directories. It does not accept cluster
+  paths or inspect provider-home contents. Symlinks, foreign ownership, and
+  unsafe existing modes fail closed; the command never chmods, replaces, or
+  deletes an unsafe path. A failure can leave only the safe directories already
+  created, which may be revalidated by a later explicit retry.
 - Build managed Broker TLS only from the validated ClusterProfile. The derived
   transport has no insecure/skip-verification path, uses TLS 1.2 or newer, and
   must not be formatted or serialized to reveal its endpoint, SNI, or CA

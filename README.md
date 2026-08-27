@@ -70,9 +70,22 @@ go build -o "${PWD}/bin/client-local" ./cmd/client-local
 choice `--launcher native|docker`; the legacy
 `agent-hostctl --mode native|docker` contract remains unchanged.
 
-The managed surface now exposes read-only `doctor`, explicit single-use
-`enroll`, and long-lived `connect`. Production `managed connect` is wired for
-owner-configured native slots: it opens one outbound TLS-authenticated Broker
+The managed surface now exposes read-only `doctor`, explicit owner-authorized
+`prepare`, single-use `enroll`, and long-lived `connect`. Prepare is the only
+managed command that creates capacity, slot, workspace, and provider-home
+directories:
+
+```bash
+client-local managed prepare \
+  --config /absolute/private/path/managed.json \
+  --runtime-policy /absolute/private/path/runtime-policy.json
+```
+
+It binds those two owner-only documents before filesystem access, never accepts
+paths from the cluster, and never reads or copies provider login state. Existing
+symlinks, foreign ownership, or unsafe permissions fail without chmod or
+replacement. Production `managed connect` is wired for owner-configured native
+slots: it opens one outbound TLS-authenticated Broker
 `Connect` stream, constructs the exact slot controllers only after Broker
 `Ready`, serves lifecycle and Actor-ingress channels, and drains every
 session-owned controller before returning. It never reconnects automatically;

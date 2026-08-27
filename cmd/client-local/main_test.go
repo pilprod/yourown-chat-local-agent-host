@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -37,8 +40,67 @@ func TestFinishEnrollmentPreservesFailureAndMarksPostSuccessCleanupNonRetryable(
 func TestProductionDependenciesWireBothAuthoritySurfaces(t *testing.T) {
 	dependencies := productionDependencies()
 	if dependencies.BYD.Executor == nil || dependencies.EnrollManaged == nil || dependencies.ConnectManaged == nil ||
-		dependencies.LoadManagedRuntimePolicy == nil || dependencies.BindManagedRuntimePolicy == nil {
+		dependencies.LoadManagedRuntimePolicy == nil || dependencies.BindManagedRuntimePolicy == nil || dependencies.PrepareManaged == nil {
 		t.Fatal("production dependencies do not wire both BYD and managed authority surfaces")
+	}
+}
+
+func TestProductionManagedPrepareMaterializesOnlyOwnerBoundPaths(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("secure managed prepare is implemented on Darwin and Linux")
+	}
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	capacityRoot := filepath.Join(base, "capacity")
+	providerRoot := filepath.Join(base, "provider-homes", "codex")
+	configPath := filepath.Join(base, "managed.json")
+	policyPath := filepath.Join(base, "runtime-policy.json")
+	writeOwnerDocument(t, configPath, map[string]any{
+		"version": "v3",
+		"capacities": []any{map[string]any{
+			"id": "codex", "runtime": "codex", "launcher": "native",
+			"slotProfileId": "codex-native", "slots": 1, "root": capacityRoot,
+		}},
+	})
+	writeOwnerDocument(t, policyPath, map[string]any{
+		"version": "v1",
+		"capacities": []any{map[string]any{
+			"id": "codex", "launcher": "native",
+			"image":        "registry.example/client-local@sha256:" + strings.Repeat("a", 64),
+			"providerHome": providerRoot, "stopTimeoutSeconds": 30,
+			"native": map[string]any{
+				"runtimeExecutable": "/opt/yourown-chat/client-local", "providerExecutable": "/opt/codex/codex",
+				"fixedArgs": []string{"managed", "runtime", "serve"}, "readinessPortBase": 18080,
+			},
+		}},
+	})
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
+	dependencies := productionDependencies()
+	dependencies.Stdout = stdout
+	dependencies.Stderr = stderr
+
+	if err := clientlocal.Execute(context.Background(), []string{
+		"managed", "prepare", "--config", configPath, "--runtime-policy", policyPath,
+	}, dependencies); err != nil {
+		t.Fatalf("managed prepare error = %v (stderr %q)", err, stderr.String())
+	}
+	for _, path := range []string{
+		filepath.Join(capacityRoot, "slots", "codex-0000"),
+		filepath.Join(capacityRoot, "slots", "codex-0000", "home"),
+		filepath.Join(capacityRoot, "workspaces", "codex-0000"),
+		filepath.Join(providerRoot, "codex-0000"),
+	} {
+		info, err := os.Lstat(path)
+		if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+			t.Fatalf("prepared path %q = info %v error %v", path, info, err)
+		}
+	}
+	if !strings.Contains(stdout.String(), "managed local directories prepared: capacities=1 advertised-slots=1") ||
+		strings.Contains(stdout.String(), base) {
+		t.Fatalf("managed prepare stdout = %q", stdout.String())
 	}
 }
 
@@ -116,4 +178,15 @@ func productionNativePlanPolicy(t *testing.T) (managed.Plan, managedruntimepolic
 		},
 	}}}
 	return plan, policy
+}
+
+func writeOwnerDocument(t *testing.T, path string, value any) {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
