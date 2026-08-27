@@ -236,6 +236,31 @@ func TestCLIRejectsUnknownModeAndUnexpectedArguments(t *testing.T) {
 	}
 }
 
+func TestLegacyHelpRemainsByteCompatible(t *testing.T) {
+	workspace := t.TempDir()
+	stdout := &bytes.Buffer{}
+	deps := testDependencies(t, workspace, &fakeExecutor{}, stdout)
+
+	if err := execute(context.Background(), []string{"help"}, deps); err != nil {
+		t.Fatalf("execute(help) error = %v", err)
+	}
+	want := "Usage: agent-hostctl <doctor|run> [flags]\n" +
+		"Run agent-hostctl <command> --help for command flags.\n"
+	if stdout.String() != want {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), want)
+	}
+
+	stderr := &bytes.Buffer{}
+	deps.stderr = stderr
+	if err := execute(context.Background(), []string{"doctor", "--help"}, deps); err != nil {
+		t.Fatalf("execute(doctor --help) error = %v", err)
+	}
+	if got := stderr.String(); !strings.Contains(got, "Usage: agent-hostctl doctor [flags]\n") ||
+		!strings.Contains(got, "runner mode: native or docker") || strings.Contains(got, "-launcher") {
+		t.Fatalf("legacy command help changed: %q", got)
+	}
+}
+
 func testDependencies(t *testing.T, workingDirectory string, executor runner.Executor, stdout io.Writer) dependencies {
 	t.Helper()
 	return dependencies{

@@ -59,6 +59,11 @@ disclosure timeline with the reporter.
   and terminal invocation results and must remain owner-readable only.
 - Give every scaled slot a separate workspace, host-state volume, Codex home,
   Claude home, public URL, and token. Do not use stateless round-robin routing.
+- Keep a `client-local managed` owner config and every referenced runnerProfile
+  owner-only. The config intentionally cannot carry credentials, environment
+  variables, MCP connections, endpoints, or commands. `managed doctor` reads
+  and plans only: it does not materialize slots, validate provider login,
+  launch a runtime, enroll a node, or contact a cluster.
 - Pin public client deployments with `AGENT_HOST_IMAGE_REF` set to an immutable
   image digest; moving tags are suitable only for explicit test upgrades.
 - Keep the host, Go toolchain, local clients, tunnel software, and operating

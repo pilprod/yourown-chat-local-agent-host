@@ -1,0 +1,159 @@
+package managed
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
+)
+
+func TestDecodeConfigAcceptsCanonicalOwnerCapacity(t *testing.T) {
+	configured := testConfig(t)
+	raw := marshalConfig(t, configured)
+
+	decoded, err := DecodeConfig(raw)
+	if err != nil {
+		t.Fatalf("DecodeConfig() error = %v", err)
+	}
+	if decoded.Version != ConfigVersionV1 || len(decoded.Capacities) != 1 {
+		t.Fatalf("decoded config = %#v", decoded)
+	}
+}
+
+func TestDecodeConfigRejectsForbiddenAndMalformedFields(t *testing.T) {
+	configured := testConfig(t)
+	base := string(marshalConfig(t, configured))
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "duplicate key", raw: strings.Replace(base, `"version":"v1"`, `"version":"v1","version":"v1"`, 1), want: "duplicate JSON object key"},
+		{name: "credentials", raw: addCapacityField(base, `"credentials":{"token":"secret"}`), want: "exactly the documented fields"},
+		{name: "environment", raw: addCapacityField(base, `"env":{"OPENAI_API_KEY":"secret"}`), want: "exactly the documented fields"},
+		{name: "MCP", raw: addCapacityField(base, `"mcpServers":[{"url":"https://mcp.example"}]`), want: "exactly the documented fields"},
+		{name: "endpoint", raw: addCapacityField(base, `"endpoint":"https://cluster.example"`), want: "exactly the documented fields"},
+		{name: "command", raw: addCapacityField(base, `"command":"sh"`), want: "exactly the documented fields"},
+		{name: "arguments", raw: addCapacityField(base, `"args":["-c","id"]`), want: "exactly the documented fields"},
+		{name: "top-level enrollment", raw: strings.Replace(base, `"capacities":`, `"enrollment":{"token":"secret"},"capacities":`, 1), want: "exactly the documented fields"},
+		{name: "missing root", raw: strings.Replace(base, `,"root":"`+configured.Capacities[0].Root+`"`, "", 1), want: "exactly the documented fields"},
+		{name: "unpaired surrogate", raw: strings.Replace(base, `"id":"codex"`, `"id":"\ud800"`, 1), want: "high surrogate"},
+		{name: "multiple documents", raw: base + `{}`, want: "multiple JSON values"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := DecodeConfig([]byte(test.raw))
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("DecodeConfig() error = %v, want containing %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestDecodeConfigRejectsNonCanonicalCapacityPolicy(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+		want   string
+	}{
+		{name: "unknown version", mutate: func(config *Config) { config.Version = "v2" }, want: "version must be"},
+		{name: "no capacities", mutate: func(config *Config) { config.Capacities = []Capacity{} }, want: "at least one capacity"},
+		{name: "invalid ID", mutate: func(config *Config) { config.Capacities[0].ID = "Codex" }, want: "lowercase DNS label"},
+		{name: "unsupported runtime", mutate: func(config *Config) { config.Capacities[0].Runtime = "shell" }, want: "runtime must be"},
+		{name: "unsupported launcher", mutate: func(config *Config) { config.Capacities[0].Launcher = "remote" }, want: "launcher must be"},
+		{name: "zero replicas", mutate: func(config *Config) { config.Capacities[0].Replicas = 0 }, want: "replicas must be"},
+		{name: "too many replicas", mutate: func(config *Config) { config.Capacities[0].Replicas = maxReplicas + 1 }, want: "replicas must be"},
+		{name: "relative profile", mutate: func(config *Config) { config.Capacities[0].RunnerProfile = "profile.json" }, want: "runnerProfile must be an absolute normalized path"},
+		{name: "non-normalized root", mutate: func(config *Config) { config.Capacities[0].Root += "/../managed" }, want: "root must be an absolute normalized path"},
+		{name: "filesystem root", mutate: func(config *Config) { config.Capacities[0].Root = string(filepath.Separator) }, want: "must not be the filesystem root"},
+		{name: "unsorted IDs", mutate: func(config *Config) {
+			second := config.Capacities[0]
+			second.ID = "alpha"
+			config.Capacities = append(config.Capacities, second)
+		}, want: "sorted unique IDs"},
+		{name: "duplicate IDs", mutate: func(config *Config) { config.Capacities = append(config.Capacities, config.Capacities[0]) }, want: "sorted unique IDs"},
+		{name: "nested roots", mutate: func(config *Config) {
+			second := config.Capacities[0]
+			second.ID = "zulu"
+			second.Root = filepath.Join(config.Capacities[0].Root, "nested")
+			config.Capacities = append(config.Capacities, second)
+		}, want: "equal or non-overlapping"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			configured := testConfig(t)
+			test.mutate(&configured)
+			_, err := DecodeConfig(marshalConfig(t, configured))
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("DecodeConfig() error = %v, want containing %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestLoadConfigRequiresOwnerOnlyRegularNonSymlinkFile(t *testing.T) {
+	directory := t.TempDir()
+	configured := testConfig(t)
+	securePath := filepath.Join(directory, "managed.json")
+	if err := os.WriteFile(securePath, marshalConfig(t, configured), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(securePath); err != nil {
+		t.Fatalf("LoadConfig(owner-only) error = %v", err)
+	}
+
+	if err := os.Chmod(securePath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(securePath); err == nil || !strings.Contains(err.Error(), "owner-only") {
+		t.Fatalf("LoadConfig(world-readable) error = %v", err)
+	}
+	if err := os.Chmod(securePath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(directory, "managed-link.json")
+	if err := os.Symlink(securePath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(linkPath); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Fatalf("LoadConfig(symlink) error = %v", err)
+	}
+	if _, err := LoadConfig(filepath.Join("relative", "managed.json")); err == nil || !strings.Contains(err.Error(), "absolute and normalized") {
+		t.Fatalf("LoadConfig(relative) error = %v", err)
+	}
+}
+
+func testConfig(t *testing.T) Config {
+	t.Helper()
+	base := t.TempDir()
+	return Config{
+		Version: ConfigVersionV1,
+		Capacities: []Capacity{{
+			ID:            "codex",
+			Runtime:       materialize.ProviderCodex,
+			Launcher:      runner.ModeNative,
+			Replicas:      2,
+			RunnerProfile: filepath.Join(base, "profiles", "codex.json"),
+			Root:          filepath.Join(base, "managed"),
+		}},
+	}
+}
+
+func marshalConfig(t *testing.T, config Config) []byte {
+	t.Helper()
+	raw, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func addCapacityField(raw, field string) string {
+	return strings.Replace(raw, `"root":`, field+`,"root":`, 1)
+}
