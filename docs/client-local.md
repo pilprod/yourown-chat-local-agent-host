@@ -6,9 +6,9 @@ eventually be launched:
 - `client-local byd ...` keeps the current device-owner authority and local A2A
   bridge behavior. It uses the same dispatcher as `agent-hostctl`.
 - `client-local managed ...` reserves cluster authority for a future outbound,
-  enrolled Substrate external Worker. This repository does not invent a
-  replacement desired-state or lifecycle protocol while that public contract
-  is unavailable.
+  enrolled Substrate external Worker. The repository has a transport-neutral
+  local desired-state domain, but does not invent a replacement wire or
+  lifecycle protocol while the public Substrate contract is unavailable.
 - `native` and `docker` are launcher choices, not authority modes. BYD selects
   them with `--launcher native|docker`; managed capacities declare a
   `launcher` field. The legacy `agent-hostctl --mode native|docker` spelling is
@@ -90,6 +90,35 @@ authentication stays in private per-slot homes and remains owned by the user
 and provider CLI. Cluster-owned execution desired state must arrive later over
 the authenticated Substrate assignment channel; it is never inferred from this
 owner document. The old v1 shape is rejected rather than reinterpreted.
+
+## Managed runtime domain contract
+
+The internal managed domain accepts cluster desired state only after an
+authenticated transport adapter has produced it. It is deliberately not JSON,
+gRPC, or Substrate wire compatibility. One desired generation contains sorted,
+unique slot assignments with an `agentId`, immutable `configRevision`, model,
+effort, immutable skill references, logical MCP grant IDs plus explicit tool
+allowlists, and immutable memory references. A desired slot cannot contain a
+runtime, launcher, root, workspace, executable, command, environment, endpoint,
+credential, upstream MCP URL, or bearer capability.
+
+Every assignment is validated against the deterministic owner capacity plan.
+The resulting runtime and `native|docker` launcher always come from
+`managed.json`; the cluster cannot override them. Each validated desired slot
+has a versioned SHA-256 identity. Local observed state is fenced by that exact
+identity and phase, so a stale process must stop before a replacement can be
+prepared, and a prepared revision must be observed before it can start.
+The accepted global generation and its complete desired-state digest must be
+persisted together before actions execute; older generations and conflicting
+contents for an already accepted generation fail closed.
+Reconcile output is deterministic, carries at most one next action per slot,
+and has redacted diagnostics that omit models, revisions, references, tools,
+paths, and desired contents.
+
+This layer performs no transport I/O, persistence, materialization, or process
+operation. The future Substrate adapter must map its authenticated assignment
+into this domain; native and Docker executors will consume the resulting plan
+in later slices. BYD does not call this contract and remains unchanged.
 
 The cluster profile is a separate owner-trusted connection document. It does
 not change capacity, launcher, or cluster-owned desired state. Its exact v1
