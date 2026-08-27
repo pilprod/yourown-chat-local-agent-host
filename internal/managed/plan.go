@@ -15,26 +15,23 @@ type Plan struct {
 	Slots      []Slot
 }
 
-// Slot contains private local paths for a future launcher adapter. Do not
-// include these fields, profile revisions, or executable details in public
-// status. Planning does not create or verify either directory.
+// Slot contains one advertised local execution slot and its private paths for
+// a future launcher adapter. It deliberately carries no agent desired state,
+// profile identity, instructions, skills, MCP configuration, or executable
+// selection. Planning does not create or verify either directory.
 type Slot struct {
 	ID                 string
 	CapacityID         string
 	Ordinal            int
 	Runtime            materialize.Provider
 	Launcher           runner.Mode
-	RunnerProfile      string
-	ProfileID          string
-	ProfileRevision    string
 	SlotDirectory      string
 	WorkspaceDirectory string
 }
 
-// BuildPlan first enforces the single-registration slot bound, then validates
-// each profile's declarative contents and expands replicas without pinning,
-// materializing, probing executables, or touching slot roots. Plans requiring
-// registration sharding fail before any profile is read.
+// BuildPlan validates and expands advertised capacity without materializing
+// cluster-owned desired state, probing executables, or touching slot roots.
+// Plans requiring registration sharding fail before any paths are used.
 func BuildPlan(config Config) (Plan, error) {
 	if err := validateConfig(config); err != nil {
 		return Plan{}, err
@@ -42,14 +39,7 @@ func BuildPlan(config Config) (Plan, error) {
 
 	plan := Plan{Capacities: len(config.Capacities)}
 	for _, capacity := range config.Capacities {
-		profile, err := materialize.LoadProfile(capacity.RunnerProfile)
-		if err != nil {
-			return Plan{}, fmt.Errorf("validate runnerProfile for capacity %q: %w", capacity.ID, err)
-		}
-		if !profileSupports(profile, capacity.Runtime) {
-			return Plan{}, fmt.Errorf("runnerProfile for capacity %q does not declare the selected runtime", capacity.ID)
-		}
-		for ordinal := 0; ordinal < capacity.Replicas; ordinal++ {
+		for ordinal := 0; ordinal < capacity.Slots; ordinal++ {
 			slotID := fmt.Sprintf("%s-%04d", capacity.ID, ordinal)
 			plan.Slots = append(plan.Slots, Slot{
 				ID:                 slotID,
@@ -57,22 +47,10 @@ func BuildPlan(config Config) (Plan, error) {
 				Ordinal:            ordinal,
 				Runtime:            capacity.Runtime,
 				Launcher:           capacity.Launcher,
-				RunnerProfile:      capacity.RunnerProfile,
-				ProfileID:          profile.ProfileID,
-				ProfileRevision:    profile.Revision,
 				SlotDirectory:      filepath.Join(capacity.Root, "slots", slotID),
 				WorkspaceDirectory: filepath.Join(capacity.Root, "workspaces", slotID),
 			})
 		}
 	}
 	return plan, nil
-}
-
-func profileSupports(profile materialize.Profile, runtime materialize.Provider) bool {
-	for _, executable := range profile.Executables {
-		if executable.Provider == runtime {
-			return true
-		}
-	}
-	return false
 }

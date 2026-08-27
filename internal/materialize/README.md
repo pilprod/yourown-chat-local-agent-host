@@ -76,17 +76,20 @@ temporary empty homes, and a minimal sanitized environment inside the slot.
 This is leakage reduction, not a filesystem sandbox: the executable is an
 already locally approved, digest-pinned binary running under the user's OS
 identity and can technically access the same files, Keychain, and sockets.
-Docker or a dedicated OS identity is a stronger optional launcher boundary for
-the dependent managed mode.
+Docker or a dedicated OS identity is a stronger optional launcher boundary.
+`client-local managed` v2 does not load this node-local document from its owner
+capacity config; doing so would let the device owner replace cluster-owned
+agent desired state.
 
 `mcpServers` must be empty in v1. A future managed worker must map logical MCP
 capabilities through a trusted local mapper or relay before this field can be
 inhabited.
 
 The immutable revision tree stores the trusted instruction, but this slice does
-not inject it into a provider invocation or mutable auth home. The dependent
-managed-worker integration must bind `Result.InstructionFile` with an official
-invocation-scoped mechanism, bind the returned private homes and verified
-executables to either a native or Docker launcher, and keep BYOD and managed
-control authority mutually exclusive. Launcher choice (`native` or `docker`) is
+not inject it into a provider invocation or mutable auth home. Any future
+managed-worker use must start from desired state received through the
+authenticated cluster assignment channel, bind `Result.InstructionFile` with
+an official invocation-scoped mechanism, and bind private homes and verified
+executables to either a native or Docker launcher. BYD and managed control
+authority remain mutually exclusive. Launcher choice (`native` or `docker`) is
 orthogonal to that authority choice.

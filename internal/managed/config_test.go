@@ -19,7 +19,7 @@ func TestDecodeConfigAcceptsCanonicalOwnerCapacity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeConfig() error = %v", err)
 	}
-	if decoded.Version != ConfigVersionV1 || len(decoded.Capacities) != 1 {
+	if decoded.Version != ConfigVersionV2 || len(decoded.Capacities) != 1 {
 		t.Fatalf("decoded config = %#v", decoded)
 	}
 }
@@ -32,10 +32,13 @@ func TestDecodeConfigRejectsForbiddenAndMalformedFields(t *testing.T) {
 		raw  string
 		want string
 	}{
-		{name: "duplicate key", raw: strings.Replace(base, `"version":"v1"`, `"version":"v1","version":"v1"`, 1), want: "duplicate JSON object key"},
+		{name: "duplicate key", raw: strings.Replace(base, `"version":"v2"`, `"version":"v2","version":"v2"`, 1), want: "duplicate JSON object key"},
 		{name: "credentials", raw: addCapacityField(base, `"credentials":{"token":"secret"}`), want: "exactly the documented fields"},
 		{name: "environment", raw: addCapacityField(base, `"env":{"OPENAI_API_KEY":"secret"}`), want: "exactly the documented fields"},
 		{name: "MCP", raw: addCapacityField(base, `"mcpServers":[{"url":"https://mcp.example"}]`), want: "exactly the documented fields"},
+		{name: "runner profile", raw: addCapacityField(base, `"runnerProfile":"/tmp/profile.json"`), want: "exactly the documented fields"},
+		{name: "instruction", raw: addCapacityField(base, `"instruction":"locally selected"`), want: "exactly the documented fields"},
+		{name: "skills", raw: addCapacityField(base, `"skills":["local-owner-selected"]`), want: "exactly the documented fields"},
 		{name: "endpoint", raw: addCapacityField(base, `"endpoint":"https://cluster.example"`), want: "exactly the documented fields"},
 		{name: "command", raw: addCapacityField(base, `"command":"sh"`), want: "exactly the documented fields"},
 		{name: "arguments", raw: addCapacityField(base, `"args":["-c","id"]`), want: "exactly the documented fields"},
@@ -55,20 +58,39 @@ func TestDecodeConfigRejectsForbiddenAndMalformedFields(t *testing.T) {
 	}
 }
 
+func TestDecodeConfigRejectsV1WithoutReinterpretingDesiredState(t *testing.T) {
+	raw := []byte(`{
+		"version":"v1",
+		"capacities":[{
+			"id":"codex",
+			"runtime":"codex",
+			"launcher":"native",
+			"replicas":2,
+			"runnerProfile":"/private/profile.json",
+			"root":"/private/managed"
+		}]
+	}`)
+
+	_, err := DecodeConfig(raw)
+	want := `managed owner config version must be "v2"; earlier versions are not reinterpreted`
+	if err == nil || err.Error() != want {
+		t.Fatalf("DecodeConfig(v1) error = %q, want %q", err, want)
+	}
+}
+
 func TestDecodeConfigRejectsNonCanonicalCapacityPolicy(t *testing.T) {
 	tests := []struct {
 		name   string
 		mutate func(*Config)
 		want   string
 	}{
-		{name: "unknown version", mutate: func(config *Config) { config.Version = "v2" }, want: "version must be"},
+		{name: "unknown version", mutate: func(config *Config) { config.Version = "v3" }, want: "version must be"},
 		{name: "no capacities", mutate: func(config *Config) { config.Capacities = []Capacity{} }, want: "at least one capacity"},
 		{name: "invalid ID", mutate: func(config *Config) { config.Capacities[0].ID = "Codex" }, want: "lowercase DNS label"},
 		{name: "unsupported runtime", mutate: func(config *Config) { config.Capacities[0].Runtime = "shell" }, want: "runtime must be"},
 		{name: "unsupported launcher", mutate: func(config *Config) { config.Capacities[0].Launcher = "remote" }, want: "launcher must be"},
-		{name: "zero replicas", mutate: func(config *Config) { config.Capacities[0].Replicas = 0 }, want: "replicas must be"},
-		{name: "too many replicas", mutate: func(config *Config) { config.Capacities[0].Replicas = maxReplicas + 1 }, want: "replicas must be"},
-		{name: "relative profile", mutate: func(config *Config) { config.Capacities[0].RunnerProfile = "profile.json" }, want: "runnerProfile must be an absolute normalized path"},
+		{name: "zero slots", mutate: func(config *Config) { config.Capacities[0].Slots = 0 }, want: "advertised slots must be"},
+		{name: "too many slots", mutate: func(config *Config) { config.Capacities[0].Slots = maxCapacitySlots + 1 }, want: "advertised slots must be"},
 		{name: "non-normalized root", mutate: func(config *Config) { config.Capacities[0].Root += "/../managed" }, want: "root must be an absolute normalized path"},
 		{name: "filesystem root", mutate: func(config *Config) { config.Capacities[0].Root = string(filepath.Separator) }, want: "must not be the filesystem root"},
 		{name: "unsorted IDs", mutate: func(config *Config) {
@@ -99,27 +121,27 @@ func TestDecodeConfigRejectsNonCanonicalCapacityPolicy(t *testing.T) {
 
 func TestDecodeConfigEnforcesSingleRegistrationSlotBoundary(t *testing.T) {
 	configured := testConfig(t)
-	configured.Capacities[0].Replicas = maxSingleRegistrationSlots / 2
+	configured.Capacities[0].Slots = maxSingleRegistrationSlots / 2
 	second := configured.Capacities[0]
 	second.ID = "zulu"
 	second.Launcher = runner.ModeDocker
-	second.Replicas = maxSingleRegistrationSlots / 2
+	second.Slots = maxSingleRegistrationSlots / 2
 	configured.Capacities = append(configured.Capacities, second)
 
 	decoded, err := DecodeConfig(marshalConfig(t, configured))
 	if err != nil {
 		t.Fatalf("DecodeConfig(%d slots) error = %v", maxSingleRegistrationSlots, err)
 	}
-	if got := decoded.Capacities[0].Replicas + decoded.Capacities[1].Replicas; got != maxSingleRegistrationSlots {
-		t.Fatalf("decoded total replicas = %d", got)
+	if got := decoded.Capacities[0].Slots + decoded.Capacities[1].Slots; got != maxSingleRegistrationSlots {
+		t.Fatalf("decoded total advertised slots = %d", got)
 	}
 	if decoded.Capacities[0].Launcher != runner.ModeNative || decoded.Capacities[1].Launcher != runner.ModeDocker {
 		t.Fatalf("decoded launchers = %q and %q", decoded.Capacities[0].Launcher, decoded.Capacities[1].Launcher)
 	}
 
-	configured.Capacities[1].Replicas++
+	configured.Capacities[1].Slots++
 	_, err = DecodeConfig(marshalConfig(t, configured))
-	want := "managed owner config plans 257 slots; the single-registration MVP supports at most 256, and larger plans require registration sharding"
+	want := "managed owner config advertises 257 slots; the single-registration MVP supports at most 256, and larger capacities require registration sharding"
 	if err == nil || err.Error() != want {
 		t.Fatalf("DecodeConfig(257 slots) error = %q, want %q", err, want)
 	}
@@ -127,9 +149,9 @@ func TestDecodeConfigEnforcesSingleRegistrationSlotBoundary(t *testing.T) {
 
 func TestDecodeConfigRejectsOversizedSingleCapacityAsRegistrationSharding(t *testing.T) {
 	configured := testConfig(t)
-	configured.Capacities[0].Replicas = maxSingleRegistrationSlots + 1
+	configured.Capacities[0].Slots = maxSingleRegistrationSlots + 1
 	_, err := DecodeConfig(marshalConfig(t, configured))
-	want := "managed owner config plans 257 slots; the single-registration MVP supports at most 256, and larger plans require registration sharding"
+	want := "managed owner config advertises 257 slots; the single-registration MVP supports at most 256, and larger capacities require registration sharding"
 	if err == nil || err.Error() != want {
 		t.Fatalf("DecodeConfig() error = %q, want %q", err, want)
 	}
@@ -171,14 +193,13 @@ func testConfig(t *testing.T) Config {
 	t.Helper()
 	base := t.TempDir()
 	return Config{
-		Version: ConfigVersionV1,
+		Version: ConfigVersionV2,
 		Capacities: []Capacity{{
-			ID:            "codex",
-			Runtime:       materialize.ProviderCodex,
-			Launcher:      runner.ModeNative,
-			Replicas:      2,
-			RunnerProfile: filepath.Join(base, "profiles", "codex.json"),
-			Root:          filepath.Join(base, "managed"),
+			ID:       "codex",
+			Runtime:  materialize.ProviderCodex,
+			Launcher: runner.ModeNative,
+			Slots:    2,
+			Root:     filepath.Join(base, "managed"),
 		}},
 	}
 }

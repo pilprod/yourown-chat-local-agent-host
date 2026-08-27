@@ -45,19 +45,19 @@ client-local managed doctor --config /absolute/private/path/managed.json
 ```
 
 The config is a trusted node-local owner document, not a kagent or Substrate
-wire type. It must be a normalized absolute, non-symlink, owner-only regular
-file. Its exact v1 shape is:
+wire type. It advertises capacity and local launcher policy only; it is not an
+agent desired-state document. It must be a normalized absolute, non-symlink,
+owner-only regular file. Its exact v2 shape is:
 
 ```json
 {
-  "version": "v1",
+  "version": "v2",
   "capacities": [
     {
       "id": "codex-native",
       "runtime": "codex",
       "launcher": "native",
-      "replicas": 2,
-      "runnerProfile": "/absolute/private/path/codex-runner-profile.json",
+      "slots": 2,
       "root": "/absolute/private/path/managed-codex"
     }
   ]
@@ -65,42 +65,43 @@ file. Its exact v1 shape is:
 ```
 
 All fields are required. Capacity IDs are sorted, unique lowercase DNS labels.
-The accepted runtimes are `codex` and `claude`; accepted launchers are `native`
-and `docker`. A capacity creates a deterministic read-only plan whose replica
-IDs are `<id>-0000`, `<id>-0001`, and so on. Planned slot and workspace paths
-are isolated below `<root>/slots` and `<root>/workspaces`.
+The accepted runtimes are `codex` and `claude`; a runtime is an offered host
+capability, not a locally selected agent. Accepted launchers are `native` and
+`docker`; the launcher is a local-owner policy boundary. A capacity creates a
+deterministic read-only plan whose slot IDs are `<id>-0000`, `<id>-0001`, and
+so on. Planned slot and workspace paths are isolated below `<root>/slots` and
+`<root>/workspaces`.
 
-The single-registration MVP accepts at most 256 planned slots across the sum of
-all capacity `replicas`, matching the maximum slot declaration in one Substrate
-`ConnectHello`. Capacities may still scale independently and mix `native` and
-`docker` launchers within that total. A plan above 256 fails before profile
-loading or materialization with an explicit registration-sharding error;
-supporting larger nodes requires multiple durable registrations and is a later
-slice. Slots are never silently truncated or split across implicit identities.
+The single-registration MVP accepts at most 256 advertised slots across the
+sum of all capacity `slots`, matching the maximum slot declaration in one
+Substrate `ConnectHello`. Capacities may still scale independently and mix
+`native` and `docker` launchers within that total. A plan above 256 fails with
+an explicit registration-sharding error; supporting larger nodes requires
+multiple durable registrations and is a later slice. Slots are never silently
+truncated or split across implicit identities.
 
 Unknown and duplicate fields are rejected. In particular, the document cannot
-contain credentials, environment variables, raw MCP definitions, network
-endpoints, executable commands, arguments, enrollment tokens, or provider OAuth
-state. Provider authentication stays in private per-slot homes and remains
-owned by the user and provider CLI.
-
-The referenced `runnerProfile` is loaded through the strict declarative runtime
-profile validator. v1 runner profiles require immutable digests and keep
-`mcpServers` empty until a trusted logical MCP mapping or relay exists.
+contain a `runnerProfile`, instructions, skills, MCP definitions, memory/RAG
+bindings, credentials, environment variables, network endpoints, executable
+commands, arguments, enrollment tokens, or provider OAuth state. Provider
+authentication stays in private per-slot homes and remains owned by the user
+and provider CLI. Cluster-owned execution desired state must arrive later over
+the authenticated Substrate assignment channel; it is never inferred from this
+owner document. The old v1 shape is rejected rather than reinterpreted.
 
 ## What doctor proves
 
 `managed doctor` proves only that:
 
 - the owner config is syntactically strict and owner-only;
-- referenced runnerProfile documents pass their declarative validation;
-- each selected runtime is present in its profile;
-- replica expansion and private local slot/workspace paths are deterministic.
+- every advertised runtime and local launcher policy is supported;
+- the single-registration advertised-slot bound is respected;
+- slot expansion and private local slot/workspace paths are deterministic.
 
-It does **not** create the configured root, materialize or pin a production
-slot, hash or probe an executable, check Codex/Claude login, start native or
-Docker launchers, enroll a node, contact kagent, or claim cluster/runtime
-readiness. There are intentionally no managed `run`, `enroll`, `connect`, or
-`scale` placeholders in this slice. Those actions must be driven by the public
-provider-neutral Substrate external-Worker lifecycle when that protocol is
-available.
+It does **not** create the configured root, receive or materialize cluster
+desired state, select or probe an executable, check Codex/Claude login, start
+native or Docker launchers, enroll a node, contact kagent, or claim
+cluster/runtime readiness. There are intentionally no managed `run`, `enroll`,
+`connect`, or `scale` placeholders in this slice. Those actions must be driven
+by the public provider-neutral Substrate external-Worker lifecycle when that
+protocol is available.

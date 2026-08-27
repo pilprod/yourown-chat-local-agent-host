@@ -21,11 +21,11 @@ import (
 )
 
 const (
-	ConfigVersionV1 = "v1"
-	maxConfigBytes  = 1 << 20
-	maxJSONDepth    = 32
-	maxCapacities   = 128
-	maxReplicas     = 1000
+	ConfigVersionV2  = "v2"
+	maxConfigBytes   = 1 << 20
+	maxJSONDepth     = 32
+	maxCapacities    = 128
+	maxCapacitySlots = 1000
 	// One external-provider ConnectHello declares at most 256 slots. The MVP
 	// persists one registration, so larger local plans require registration
 	// sharding rather than silently truncating the declaration.
@@ -43,16 +43,16 @@ type Config struct {
 	Capacities []Capacity `json:"capacities"`
 }
 
-// Capacity maps a locally trusted runnerProfile to a deterministic number of
-// isolated slot/workspace paths. Root is a plan root only: doctor does not
-// create it, inspect it, or materialize any profile into it.
+// Capacity advertises locally available execution inventory. Runtime is an
+// offered capability and Launcher is a local-owner policy; neither selects
+// cluster-owned agent desired state. Root is a plan root only: doctor does not
+// create or inspect it.
 type Capacity struct {
-	ID            string               `json:"id"`
-	Runtime       materialize.Provider `json:"runtime"`
-	Launcher      runner.Mode          `json:"launcher"`
-	Replicas      int                  `json:"replicas"`
-	RunnerProfile string               `json:"runnerProfile"`
-	Root          string               `json:"root"`
+	ID       string               `json:"id"`
+	Runtime  materialize.Provider `json:"runtime"`
+	Launcher runner.Mode          `json:"launcher"`
+	Slots    int                  `json:"slots"`
+	Root     string               `json:"root"`
 }
 
 // LoadConfig reads one explicitly selected owner-only local configuration.
@@ -88,12 +88,16 @@ func DecodeConfig(raw []byte) (Config, error) {
 	if err := requireExactKeys(top, "version", "capacities"); err != nil {
 		return Config{}, fmt.Errorf("managed owner config %w", err)
 	}
+	var version string
+	if err := json.Unmarshal(top["version"], &version); err != nil || version != ConfigVersionV2 {
+		return Config{}, fmt.Errorf("managed owner config version must be %q; earlier versions are not reinterpreted", ConfigVersionV2)
+	}
 	var capacities []map[string]json.RawMessage
 	if err := json.Unmarshal(top["capacities"], &capacities); err != nil {
 		return Config{}, fmt.Errorf("managed owner config capacities must be an array of objects")
 	}
 	for _, capacity := range capacities {
-		if err := requireExactKeys(capacity, "id", "runtime", "launcher", "replicas", "runnerProfile", "root"); err != nil {
+		if err := requireExactKeys(capacity, "id", "runtime", "launcher", "slots", "root"); err != nil {
 			return Config{}, fmt.Errorf("managed owner capacity %w", err)
 		}
 	}
@@ -114,8 +118,8 @@ func DecodeConfig(raw []byte) (Config, error) {
 }
 
 func validateConfig(config Config) error {
-	if config.Version != ConfigVersionV1 {
-		return fmt.Errorf("managed owner config version must be %q", ConfigVersionV1)
+	if config.Version != ConfigVersionV2 {
+		return fmt.Errorf("managed owner config version must be %q; earlier versions are not reinterpreted", ConfigVersionV2)
 	}
 	if config.Capacities == nil || len(config.Capacities) == 0 {
 		return fmt.Errorf("managed owner config must contain at least one capacity")
@@ -125,7 +129,7 @@ func validateConfig(config Config) error {
 	}
 
 	previousID := ""
-	totalReplicas := 0
+	totalSlots := 0
 	for _, capacity := range config.Capacities {
 		if len(capacity.ID) > maxCapacityIDLen || !capacityIDPattern.MatchString(capacity.ID) {
 			return fmt.Errorf("managed owner capacity ID must be a lowercase DNS label no longer than %d characters", maxCapacityIDLen)
@@ -140,15 +144,12 @@ func validateConfig(config Config) error {
 		if capacity.Launcher != runner.ModeNative && capacity.Launcher != runner.ModeDocker {
 			return fmt.Errorf("managed owner capacity %q launcher must be %q or %q", capacity.ID, runner.ModeNative, runner.ModeDocker)
 		}
-		if capacity.Replicas < 1 || capacity.Replicas > maxReplicas {
-			return fmt.Errorf("managed owner capacity %q replicas must be between 1 and %d", capacity.ID, maxReplicas)
+		if capacity.Slots < 1 || capacity.Slots > maxCapacitySlots {
+			return fmt.Errorf("managed owner capacity %q advertised slots must be between 1 and %d", capacity.ID, maxCapacitySlots)
 		}
-		totalReplicas += capacity.Replicas
-		if totalReplicas > maxSingleRegistrationSlots {
-			return fmt.Errorf("managed owner config plans %d slots; the single-registration MVP supports at most %d, and larger plans require registration sharding", totalReplicas, maxSingleRegistrationSlots)
-		}
-		if err := validateAbsoluteNormalizedPath(capacity.RunnerProfile, "runnerProfile", capacity.ID, false); err != nil {
-			return err
+		totalSlots += capacity.Slots
+		if totalSlots > maxSingleRegistrationSlots {
+			return fmt.Errorf("managed owner config advertises %d slots; the single-registration MVP supports at most %d, and larger capacities require registration sharding", totalSlots, maxSingleRegistrationSlots)
 		}
 		if err := validateAbsoluteNormalizedPath(capacity.Root, "root", capacity.ID, true); err != nil {
 			return err

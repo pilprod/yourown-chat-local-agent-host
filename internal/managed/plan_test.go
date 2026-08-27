@@ -1,26 +1,23 @@
 package managed
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
 )
 
-func TestBuildPlanExpandsReplicasDeterministicallyWithoutMaterializing(t *testing.T) {
+func TestBuildPlanExpandsAdvertisedSlotsDeterministicallyWithoutMaterializing(t *testing.T) {
 	directory := t.TempDir()
-	profilePath := writeProfile(t, directory, testRunnerProfile(t, materialize.ProviderClaude, materialize.ProviderCodex))
 	root := filepath.Join(directory, "not-created-managed-root")
 	config := Config{
-		Version: ConfigVersionV1,
+		Version: ConfigVersionV2,
 		Capacities: []Capacity{
-			{ID: "claude", Runtime: materialize.ProviderClaude, Launcher: runner.ModeDocker, Replicas: 1, RunnerProfile: profilePath, Root: root},
-			{ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, Replicas: 2, RunnerProfile: profilePath, Root: root},
+			{ID: "claude", Runtime: materialize.ProviderClaude, Launcher: runner.ModeDocker, Slots: 1, Root: root},
+			{ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, Slots: 2, Root: root},
 		},
 	}
 
@@ -50,46 +47,47 @@ func TestBuildPlanExpandsReplicasDeterministicallyWithoutMaterializing(t *testin
 			t.Fatalf("slot[%d].WorkspaceDirectory = %q", index, slot.WorkspaceDirectory)
 		}
 	}
+	if first.Slots[0].Runtime != materialize.ProviderClaude || first.Slots[0].Launcher != runner.ModeDocker {
+		t.Fatalf("claude offered capacity = %#v", first.Slots[0])
+	}
+	if first.Slots[1].Runtime != materialize.ProviderCodex || first.Slots[1].Launcher != runner.ModeNative {
+		t.Fatalf("codex offered capacity = %#v", first.Slots[1])
+	}
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
-		t.Fatalf("planned root was touched: stat error = %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(directory, ".runtime-profile.json")); !os.IsNotExist(err) {
-		t.Fatalf("profile revision pin was created: stat error = %v", err)
+		t.Fatalf("advertised capacity root was touched: stat error = %v", err)
 	}
 }
 
-func TestBuildPlanRejectsProfileWithoutSelectedRuntime(t *testing.T) {
-	directory := t.TempDir()
-	profilePath := writeProfile(t, directory, testRunnerProfile(t, materialize.ProviderClaude))
-	config := Config{
-		Version: ConfigVersionV1,
-		Capacities: []Capacity{{
-			ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, Replicas: 1,
-			RunnerProfile: profilePath, Root: filepath.Join(directory, "managed"),
-		}},
-	}
-
-	_, err := BuildPlan(config)
-	if err == nil || !strings.Contains(err.Error(), "does not declare the selected runtime") {
-		t.Fatalf("BuildPlan() error = %v", err)
+func TestSlotPlanDoesNotCarryClusterDesiredState(t *testing.T) {
+	for _, forbidden := range []string{
+		"RunnerProfile",
+		"ProfileID",
+		"ProfileRevision",
+		"Instruction",
+		"Skills",
+		"MCPServers",
+		"Executable",
+	} {
+		if _, exists := reflect.TypeOf(Slot{}).FieldByName(forbidden); exists {
+			t.Fatalf("managed capacity slot unexpectedly carries cluster desired-state field %q", forbidden)
+		}
 	}
 }
 
-func TestBuildPlanKeepsExistingReplicaSlotsStableWhenCapacityGrows(t *testing.T) {
+func TestBuildPlanKeepsExistingSlotsStableWhenCapacityGrows(t *testing.T) {
 	directory := t.TempDir()
-	profilePath := writeProfile(t, directory, testRunnerProfile(t, materialize.ProviderCodex))
 	config := Config{
-		Version: ConfigVersionV1,
+		Version: ConfigVersionV2,
 		Capacities: []Capacity{{
-			ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, Replicas: 2,
-			RunnerProfile: profilePath, Root: filepath.Join(directory, "managed"),
+			ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, Slots: 2,
+			Root: filepath.Join(directory, "managed"),
 		}},
 	}
 	initial, err := BuildPlan(config)
 	if err != nil {
 		t.Fatalf("BuildPlan(initial) error = %v", err)
 	}
-	config.Capacities[0].Replicas = 3
+	config.Capacities[0].Slots = 3
 	expanded, err := BuildPlan(config)
 	if err != nil {
 		t.Fatalf("BuildPlan(expanded) error = %v", err)
@@ -98,19 +96,18 @@ func TestBuildPlanKeepsExistingReplicaSlotsStableWhenCapacityGrows(t *testing.T)
 		t.Fatalf("slot counts = %d and %d", len(initial.Slots), len(expanded.Slots))
 	}
 	if !reflect.DeepEqual(initial.Slots, expanded.Slots[:len(initial.Slots)]) {
-		t.Fatalf("existing replicas changed after scale-up:\ninitial=%#v\nexpanded=%#v", initial.Slots, expanded.Slots)
+		t.Fatalf("existing slots changed after capacity increase:\ninitial=%#v\nexpanded=%#v", initial.Slots, expanded.Slots)
 	}
 }
 
 func TestBuildPlanExpandsSingleRegistrationBoundaryAcrossLaunchers(t *testing.T) {
 	directory := t.TempDir()
-	profilePath := writeProfile(t, directory, testRunnerProfile(t, materialize.ProviderClaude, materialize.ProviderCodex))
 	root := filepath.Join(directory, "single-registration-plan")
 	config := Config{
-		Version: ConfigVersionV1,
+		Version: ConfigVersionV2,
 		Capacities: []Capacity{
-			{ID: "claude", Runtime: materialize.ProviderClaude, Launcher: runner.ModeDocker, Replicas: 128, RunnerProfile: profilePath, Root: root},
-			{ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, Replicas: 128, RunnerProfile: profilePath, Root: root},
+			{ID: "claude", Runtime: materialize.ProviderClaude, Launcher: runner.ModeDocker, Slots: 128, Root: root},
+			{ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, Slots: 128, Root: root},
 		},
 	}
 
@@ -140,72 +137,27 @@ func TestBuildPlanExpandsSingleRegistrationBoundaryAcrossLaunchers(t *testing.T)
 		}
 	}
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
-		t.Fatalf("planned root was touched: stat error = %v", err)
+		t.Fatalf("advertised capacity root was touched: stat error = %v", err)
 	}
 }
 
-func TestBuildPlanRejectsRegistrationShardingBeforeReadingProfiles(t *testing.T) {
+func TestBuildPlanRejectsRegistrationShardingWithoutTouchingRoots(t *testing.T) {
 	directory := t.TempDir()
-	missingProfile := filepath.Join(directory, "must-not-be-read.json")
 	root := filepath.Join(directory, "must-not-be-created")
 	config := Config{
-		Version: ConfigVersionV1,
+		Version: ConfigVersionV2,
 		Capacities: []Capacity{
-			{ID: "claude", Runtime: materialize.ProviderClaude, Launcher: runner.ModeDocker, Replicas: 128, RunnerProfile: missingProfile, Root: root},
-			{ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, Replicas: 129, RunnerProfile: missingProfile, Root: root},
+			{ID: "claude", Runtime: materialize.ProviderClaude, Launcher: runner.ModeDocker, Slots: 128, Root: root},
+			{ID: "codex", Runtime: materialize.ProviderCodex, Launcher: runner.ModeNative, Slots: 129, Root: root},
 		},
 	}
 
 	_, err := BuildPlan(config)
-	want := "managed owner config plans 257 slots; the single-registration MVP supports at most 256, and larger plans require registration sharding"
+	want := "managed owner config advertises 257 slots; the single-registration MVP supports at most 256, and larger capacities require registration sharding"
 	if err == nil || err.Error() != want {
 		t.Fatalf("BuildPlan() error = %q, want %q", err, want)
 	}
-	if _, err := os.Stat(missingProfile); !os.IsNotExist(err) {
-		t.Fatalf("profile path was touched: stat error = %v", err)
-	}
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
-		t.Fatalf("planned root was touched: stat error = %v", err)
+		t.Fatalf("advertised capacity root was touched: stat error = %v", err)
 	}
-}
-
-func testRunnerProfile(t *testing.T, providers ...materialize.Provider) materialize.Profile {
-	t.Helper()
-	profile := materialize.Profile{
-		Version:   materialize.ProfileVersionV1,
-		ProfileID: "shared-runtime",
-		Instruction: materialize.Artifact{
-			Content: "trusted local instruction",
-			SHA256:  materialize.ComputeDigest([]byte("trusted local instruction")),
-		},
-		Skills:     []materialize.Skill{},
-		MCPServers: []materialize.MCPServer{},
-	}
-	for _, provider := range providers {
-		profile.Executables = append(profile.Executables, materialize.Executable{
-			Provider: provider,
-			Path:     "/opt/agent-clients/" + string(provider),
-			SHA256:   "sha256:" + strings.Repeat(string('1'+rune(len(profile.Executables))), 64),
-			Version:  string(provider) + " test",
-		})
-	}
-	revision, err := materialize.ComputeRevision(profile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	profile.Revision = revision
-	return profile
-}
-
-func writeProfile(t *testing.T, directory string, profile materialize.Profile) string {
-	t.Helper()
-	raw, err := json.Marshal(profile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(directory, "runner-profile.json")
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return path
 }

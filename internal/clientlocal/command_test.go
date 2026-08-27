@@ -50,17 +50,15 @@ func TestBYDDelegatesToSharedRunnerWithLauncherFlag(t *testing.T) {
 
 func TestManagedDoctorValidatesPlanWithoutClaimingRuntimeReadiness(t *testing.T) {
 	directory := t.TempDir()
-	profilePath := writeClientLocalProfile(t, directory)
-	plannedRoot := filepath.Join(directory, "planned-but-not-created")
+	plannedRoot := filepath.Join(directory, "advertised-but-not-created")
 	config := managed.Config{
-		Version: managed.ConfigVersionV1,
+		Version: managed.ConfigVersionV2,
 		Capacities: []managed.Capacity{{
-			ID:            "codex",
-			Runtime:       materialize.ProviderCodex,
-			Launcher:      runner.ModeNative,
-			Replicas:      3,
-			RunnerProfile: profilePath,
-			Root:          plannedRoot,
+			ID:       "codex",
+			Runtime:  materialize.ProviderCodex,
+			Launcher: runner.ModeNative,
+			Slots:    3,
+			Root:     plannedRoot,
 		}},
 	}
 	configPath := filepath.Join(directory, "managed.json")
@@ -75,25 +73,22 @@ func TestManagedDoctorValidatesPlanWithoutClaimingRuntimeReadiness(t *testing.T)
 		t.Fatalf("Execute() error = %v", err)
 	}
 	wantLines := []string{
-		"managed config valid: version=v1 capacities=1 planned-slots=3",
-		"validation scope: owner config syntax, runnerProfile documents, selected-runtime mapping, and deterministic slot paths",
-		"runtime readiness: not checked; no slot materialization, executable probes, provider authentication, launcher startup, enrollment, or cluster connectivity was performed",
+		"managed capacity config valid: version=v2 capacities=1 advertised-slots=3",
+		"validation scope: owner capacity syntax, offered runtimes, local launcher policy, advertised slot bounds, and deterministic local paths",
+		"runtime readiness: not checked; no cluster desired state, executable selection, provider authentication, launcher startup, enrollment, or cluster connectivity was received or performed",
 	}
 	for _, line := range wantLines {
 		if !strings.Contains(stdout.String(), line) {
 			t.Fatalf("stdout = %q, want line %q", stdout.String(), line)
 		}
 	}
-	for _, private := range []string{directory, profilePath, plannedRoot, "sha256:"} {
+	for _, private := range []string{directory, plannedRoot, "sha256:"} {
 		if strings.Contains(stdout.String(), private) {
-			t.Fatalf("stdout exposes private profile detail %q: %q", private, stdout.String())
+			t.Fatalf("stdout exposes private capacity detail %q: %q", private, stdout.String())
 		}
 	}
 	if _, err := os.Stat(plannedRoot); !os.IsNotExist(err) {
 		t.Fatalf("managed doctor touched planned root: stat error = %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(directory, ".runtime-profile.json")); !os.IsNotExist(err) {
-		t.Fatalf("managed doctor pinned a production slot: stat error = %v", err)
 	}
 }
 
@@ -182,32 +177,6 @@ func makeBYDSlot(t *testing.T, id string) string {
 		}
 	}
 	return slot
-}
-
-func writeClientLocalProfile(t *testing.T, directory string) string {
-	t.Helper()
-	instruction := "trusted local instruction"
-	profile := materialize.Profile{
-		Version:   materialize.ProfileVersionV1,
-		ProfileID: "client-local-test",
-		Executables: []materialize.Executable{{
-			Provider: materialize.ProviderCodex,
-			Path:     "/opt/agent-clients/codex",
-			SHA256:   "sha256:" + strings.Repeat("1", 64),
-			Version:  "codex test",
-		}},
-		Instruction: materialize.Artifact{Content: instruction, SHA256: materialize.ComputeDigest([]byte(instruction))},
-		Skills:      []materialize.Skill{},
-		MCPServers:  []materialize.MCPServer{},
-	}
-	revision, err := materialize.ComputeRevision(profile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	profile.Revision = revision
-	path := filepath.Join(directory, "runner-profile.json")
-	writeOwnerJSON(t, path, profile)
-	return path
 }
 
 func writeOwnerJSON(t *testing.T, path string, value any) {

@@ -99,12 +99,12 @@ func managedDoctor(ctx context.Context, arguments []string, deps Dependencies) e
 	}
 	plan, err := deps.BuildManagedPlan(configured)
 	if err != nil {
-		return fmt.Errorf("build managed local slot plan: %w", err)
+		return fmt.Errorf("build managed advertised-capacity plan: %w", err)
 	}
 
-	fmt.Fprintf(deps.Stdout, "managed config valid: version=%s capacities=%d planned-slots=%d\n", configured.Version, plan.Capacities, len(plan.Slots))
-	fmt.Fprintln(deps.Stdout, "validation scope: owner config syntax, runnerProfile documents, selected-runtime mapping, and deterministic slot paths")
-	fmt.Fprintln(deps.Stdout, "runtime readiness: not checked; no slot materialization, executable probes, provider authentication, launcher startup, enrollment, or cluster connectivity was performed")
+	fmt.Fprintf(deps.Stdout, "managed capacity config valid: version=%s capacities=%d advertised-slots=%d\n", configured.Version, plan.Capacities, len(plan.Slots))
+	fmt.Fprintln(deps.Stdout, "validation scope: owner capacity syntax, offered runtimes, local launcher policy, advertised slot bounds, and deterministic local paths")
+	fmt.Fprintln(deps.Stdout, "runtime readiness: not checked; no cluster desired state, executable selection, provider authentication, launcher startup, enrollment, or cluster connectivity was received or performed")
 	return nil
 }
 

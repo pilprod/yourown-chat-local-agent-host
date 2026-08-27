@@ -64,8 +64,11 @@ uses `--launcher native|docker` so launcher choice is not confused with
 authority. The legacy `agent-hostctl --mode native|docker` contract remains
 unchanged. `client-local managed` currently exposes only a read-only `doctor`;
 it does not pretend that Substrate external-Worker enrollment or lifecycle is
-available. Its single-registration plan fails closed above 256 total replicas;
-larger plans require explicit registration sharding rather than truncation. See
+available. Its single-registration plan fails closed above 256 advertised slots;
+larger plans require explicit registration sharding rather than truncation. Its
+v2 owner config advertises only runtime capacity, launcher policy, slot count,
+and isolated roots; it cannot select runner profiles or cluster-owned agent
+desired state, and v1 is rejected rather than reinterpreted. See
 [docs/client-local.md](docs/client-local.md) for the strict owner-config format
 and validation boundary.
 
