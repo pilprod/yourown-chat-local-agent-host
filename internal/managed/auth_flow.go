@@ -402,64 +402,75 @@ func (flow *AuthFlow) Enroll(ctx context.Context, enrollmentCredential *Ephemera
 
 // MintSession loads the durable refresh credential only for one broker call
 // and returns a validated, in-memory-only SessionGrant. It never updates or
-// persists registration or session state.
+// persists registration or session state. Callers that need to open Connect
+// must use MintSessionForRegistration so the Hello identity comes from the
+// exact durable state used for the mint exchange.
 func (flow *AuthFlow) MintSession(ctx context.Context) (SessionGrant, error) {
+	_, grant, err := flow.MintSessionForRegistration(ctx)
+	return grant, err
+}
+
+// MintSessionForRegistration returns the exact registration identity whose
+// refresh credential authorized the returned grant. Keeping both values in
+// one operation prevents a Connect caller from reloading a different durable
+// identity between MintSession and Hello construction.
+func (flow *AuthFlow) MintSessionForRegistration(ctx context.Context) (string, SessionGrant, error) {
 	if flow == nil || flow.broker == nil || flow.registrations == nil || flow.now == nil {
-		return SessionGrant{}, fmt.Errorf("managed authentication flow is not initialized")
+		return "", SessionGrant{}, fmt.Errorf("managed authentication flow is not initialized")
 	}
 	if ctx == nil {
-		return SessionGrant{}, fmt.Errorf("managed session context is required")
+		return "", SessionGrant{}, fmt.Errorf("managed session context is required")
 	}
 	if err := ctx.Err(); err != nil {
-		return SessionGrant{}, err
+		return "", SessionGrant{}, err
 	}
 
 	state, err := flow.registrations.Load()
 	defer state.Destroy()
 	if err != nil {
-		return SessionGrant{}, fmt.Errorf("load managed registration for session: %w", err)
+		return "", SessionGrant{}, fmt.Errorf("load managed registration for session: %w", err)
 	}
 	if err := validateRegistrationState(&state, true); err != nil {
-		return SessionGrant{}, fmt.Errorf("validate managed registration for session: %w", err)
+		return "", SessionGrant{}, fmt.Errorf("validate managed registration for session: %w", err)
 	}
 	if state.Revoked() {
-		return SessionGrant{}, ErrRegistrationRevoked
+		return "", SessionGrant{}, ErrRegistrationRevoked
 	}
 	if state.ClusterProfileID != flow.clusterProfileID || state.ClusterProfileRevision != flow.clusterProfileRevision {
-		return SessionGrant{}, fmt.Errorf("%w: durable binding differs from the trusted profile", ErrRegistrationClusterMismatch)
+		return "", SessionGrant{}, fmt.Errorf("%w: durable binding differs from the trusted profile", ErrRegistrationClusterMismatch)
 	}
 	registeredPolicy, ok := state.SlotPolicy()
 	if !ok {
-		return SessionGrant{}, fmt.Errorf("managed registration has no slot capability policy")
+		return "", SessionGrant{}, fmt.Errorf("managed registration has no slot capability policy")
 	}
 	refreshBytes, ok := state.RefreshCredential()
 	if !ok {
-		return SessionGrant{}, fmt.Errorf("managed registration has no active refresh credential")
+		return "", SessionGrant{}, fmt.Errorf("managed registration has no active refresh credential")
 	}
 	refreshCredential, err := NewEphemeralCredential(refreshBytes)
 	zeroSecret(refreshBytes)
 	if err != nil {
-		return SessionGrant{}, fmt.Errorf("load managed refresh credential: %w", err)
+		return "", SessionGrant{}, fmt.Errorf("load managed refresh credential: %w", err)
 	}
 	defer refreshCredential.Destroy()
 	if err := ctx.Err(); err != nil {
-		return SessionGrant{}, err
+		return "", SessionGrant{}, err
 	}
 
 	grant, err := flow.broker.MintSession(ctx, state.RegistrationUID, &refreshCredential)
 	if err != nil {
 		grant.Destroy()
-		return SessionGrant{}, fmt.Errorf("mint managed session credential: %w", err)
+		return "", SessionGrant{}, fmt.Errorf("mint managed session credential: %w", err)
 	}
 	if err := grant.validate(flow.now()); err != nil {
 		grant.Destroy()
-		return SessionGrant{}, fmt.Errorf("validate managed session grant: %w", err)
+		return "", SessionGrant{}, fmt.Errorf("validate managed session grant: %w", err)
 	}
 	if !grant.SlotPolicy().Equal(registeredPolicy) {
 		grant.Destroy()
-		return SessionGrant{}, fmt.Errorf("managed session grant slot capability policy differs from enrollment")
+		return "", SessionGrant{}, fmt.Errorf("managed session grant slot capability policy differs from enrollment")
 	}
-	return grant, nil
+	return state.RegistrationUID, grant, nil
 }
 
 func enrollmentPersistenceUncertain(cause error) error {

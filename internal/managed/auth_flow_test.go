@@ -455,11 +455,14 @@ func TestAuthFlowMintSessionUsesRefreshTransiently(t *testing.T) {
 		return NewSessionGrant(sessionToken, expiresAt, slotPolicyForTest("codex-native", 1))
 	}
 	flow := mustNewAuthFlow(t, broker, store, "cluster-01", authTestNow)
-	grant, err := flow.MintSession(context.Background())
+	registrationUID, grant, err := flow.MintSessionForRegistration(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer grant.Destroy()
+	if registrationUID != "registration-01" {
+		t.Fatalf("session registration UID = %q", registrationUID)
+	}
 	assertCredentialDestroyed(t, broker.retainedMintCredential())
 	if broker.mintCallCount() != 1 || !grant.ExpiresAt().Equal(expiresAt) {
 		t.Fatalf("mint calls=%d expiry=%v", broker.mintCallCount(), grant.ExpiresAt())
