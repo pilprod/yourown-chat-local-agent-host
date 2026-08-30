@@ -58,6 +58,13 @@ go build -o "${PWD}/bin/agent-hostctl" ./cmd/agent-hostctl
 go build -o "${PWD}/bin/client-local" ./cmd/client-local
 ```
 
+The managed `client-local` binary and the complete test suite currently require
+the in-development ExternalSlot Substrate module. `go.mod` intentionally keeps
+the non-release placeholder `github.com/agent-substrate/substrate v0.0.0` until
+a real public immutable version exists. A developer may use an external
+`go.work` for local integration, but a workspace-backed build is not release
+evidence and every publication path runs with `GOWORK=off`.
+
 `client-local` makes the control-authority choice explicit:
 
 - `client-local byd` keeps lifecycle and A2A exposure under the device owner. It
@@ -100,6 +107,20 @@ rejects `--device-auth`. This owner-only command has no ClusterProfile or
 Broker input, never runs from `connect`, and attaches the provider directly to
 the operator terminal without capturing its output. See the
 [official OpenAI authentication documentation](https://learn.chatgpt.com/docs/auth).
+The ordinary browser callback can complete the login automatically, so a
+separate code is expected only from an explicitly selected device-auth flow.
+Login holds the same exclusive slot lifecycle lock as the runtime, pins the
+exact provider-home directory before provider startup, quiesces the complete
+process group, restores a provider-widened `0755` home to `0700`, and validates
+the fixed empty kagent ownership marker without opening provider credentials.
+Group/other write access taints the login: the pinned directory is contained
+back to `0700`, no ownership marker is issued, and the command fails closed.
+If complete process-group exit cannot be proven, the slot lock is durably
+quarantined and later runtime/login acquisition fails closed until the device
+owner proves no descendants remain and removes that exact owner-only lock file.
+This advisory lock coordinates cooperating client-local processes; the
+owner-pinned provider executable still runs as the same OS user, so containment
+of a malicious same-UID binary requires a separate OS sandbox or user boundary.
 Managed Codex login and every later managed Codex turn force file credential
 storage, so `auth.json` stays below that slot's `CODEX_HOME` instead of falling
 back to a shared OS keyring. Treat it as a password-equivalent mode-`0600`
@@ -109,11 +130,18 @@ Production `managed connect` is wired for owner-configured native
 slots: it opens one outbound TLS-authenticated Broker
 `Connect` stream, constructs the exact slot controllers only after Broker
 `Ready`, serves lifecycle and Actor-ingress channels, and drains every
-session-owned controller before returning. It never reconnects automatically;
-a new operator invocation must acquire the registration lease and mint a new
-session. This local wiring is implemented and tested, but it is not a claim that
-any particular Substrate, kagent, or Temporal deployment has passed cluster
-end-to-end validation.
+session-owned controller before returning. Before any attempt reaches `Ready`,
+it retains the registration lease, mints a fresh short-lived grant, and retries
+transient Broker or transport failures with bounded exponential backoff and
+jitter. Loss of a generation that reached `Ready` drains its local controllers
+and fails closed: current Substrate cannot replay the exact existing
+`Herder.Run` desired state onto a replacement generation, so reconnecting would
+risk advertising a Worker with no corresponding local process. Protocol, local
+binding, incomplete cleanup, and Broker `ABORTED` replacement errors are also
+terminal; automatically taking a replaced generation back would make two
+clients sharing one registration livelock. This local wiring is implemented and
+tested, but it is not a claim that any particular Substrate, kagent, or Temporal
+deployment has passed cluster end-to-end validation.
 
 Enrollment requires the same capacity config and runtime policy as connect.
 The client validates both the owner-supplied and resolved registration paths
@@ -123,7 +151,11 @@ the durable refresh credential.
 Managed transport is cluster-neutral gRPC over server-authenticated TLS 1.2 or
 newer. ClusterProfile v1 accepts a strict HTTPS Broker endpoint plus either
 system roots or a parsed inline CA bundle; there is no insecure fallback and no
-Cloudflare dependency. Temporal does not connect to `client-local`: Temporal
+Cloudflare dependency. Production should name a stable TLS endpoint on the
+cluster load balancer or a dedicated authenticated gateway listener; a
+developer `kubectl port-forward` is not a deployment dependency. The verified
+TLS server name is also used as HTTP/2 `:authority`, including when the endpoint
+itself is an IP address. Temporal does not connect to `client-local`: Temporal
 workflows coordinate through kagent, while kagent and the cluster-side provider
 path use Substrate to reach the outbound client session.
 
@@ -135,12 +167,52 @@ home roots, fixed child argv, readiness ports, and stop timeouts without giving
 those choices to the cluster. Docker policies are rejected by the production
 binding: managed Docker remains trusted-runtime-only and release-blocked by the
 long-lived writable secret bind, missing workspace/provider/state mounts, and
-absence of a certified managed image. Skills, MCP, and memory integration are
-also later work and non-empty declarations fail closed. See
+absence of a certified managed image. The legacy `client-local-v2` runtime
+rejects declarative resources. The explicit `kagent-codex-v1` and
+`kagent-claude-v1` adapter ABIs accept the same standalone skill contract:
+credential-free OCI artifacts pinned by digest and located below the exact
+`<runtime-image-repository>/skills/` namespace derived from local owner policy.
+External pulls are anonymous and never consult ambient Docker credentials;
+private skill repositories remain unavailable until a separate explicit owner
+credential binding exists. MCP, plugin, and shared-agent declarations remain
+fail-closed. Both external
+paths accept the
+compiler's canonical credential-free v2 model/instruction selection and
+translate it inside the corresponding adapter; private executable, version,
+network, and protocol settings never enter the Revision. See
 [docs/client-local.md](docs/client-local.md) for the exact schemas, per-slot
 provider login, and security boundary. Durable registration state v3 binds the
 ClusterProfile ID and revision to the immutable server-issued slot policy; v2
 and earlier state is rejected rather than silently migrated.
+
+Native runtime-policy also has an owner-only `runtimeContract`. Existing files
+default to `client-local-v2`; `kagent-codex-v1` and `kagent-claude-v1` reserve
+pinned external-host ABIs with per-activation state, dedicated marked per-slot
+provider homes, fixed-safe dynamic argv, and no cluster-supplied executable,
+argv, path, network-widening, or secret-environment authority. Native
+activation is enabled on Linux and macOS only when local policy explicitly sets
+`native.hostFilesystemAccess` to `host-read`. This gates the complete native
+activation, not only skills: these adapters retain host reads for owner-selected
+local tools and are not workspace-only. Provider credential paths remain
+explicitly denied. The pinned Codex adapter must
+complete its own official external-host preflight before constructing the
+driver or binding its listener: the generated named permission profile must
+allow workspace writes
+while denying direct and symlink reads of the dedicated `CODEX_HOME/auth.json`.
+The host commits activation only after authenticated readiness, so a failed
+child preflight is terminated rather than exposed. Windows remains fail-closed.
+The Claude adapter checks its exact owner-pinned executable and authenticated
+provider home, disables user/project/local settings and hooks, refuses
+permission bypass, and fails closed if Claude's OS sandbox is unavailable. The
+portable kagent v2 activation maps Codex `serviceTier=fast` to the fixed child
+speed and accepts the current `max` and `ultra` reasoning efforts; Claude
+reasoning effort/service tier and unknown values remain fail-closed.
+The ABI uses independent random 64-hex readiness and transport tokens. Its
+transport v2 challenge/response proves the listener on every connection without
+sending the raw transport key, closing the fixed-port rebind gap before Actor
+bytes are released. Legacy `client-local-v2` keeps its existing single-token,
+protocol-v1 behavior. The exact schema and boundary are documented in
+[docs/client-local.md](docs/client-local.md).
 
 For a native slot, keep host configuration in canonical `AGENT_HOST_*`
 variables and pass credentials only by file path. The manager deliberately
@@ -306,6 +378,7 @@ to a dedicated Git worktree, and uses a token even for local requests:
 git clone https://github.com/pilprod/yourown-chat-local-agent-host.git
 cd yourown-chat-local-agent-host
 
+# Available after go.mod contains the real public immutable Substrate pin.
 go test ./...
 
 export AGENT_HOST_WORKSPACE=/absolute/path/to/dedicated/worktree
@@ -491,8 +564,11 @@ If the host restarts while a reservation is still running, it records an
 operator must inspect the workspace and submit a deliberate new message ID if
 another attempt is safe.
 
-Canceling an A2A task terminates the active CLI process group. The canceled
-message remains a cached terminal result and is not executed again on retry.
+Canceling an A2A task terminates the active CLI process group and waits for the
+complete group to disappear before releasing the shared runtime/login slot. If
+that cannot be proven, the slot is durably quarantined instead of being reused.
+The canceled message remains a cached terminal result and is not executed again
+on retry.
 
 ## Scale agent slots
 
@@ -520,17 +596,57 @@ before load-balanced replicas are safe.
 
 ## Release image
 
-`cloudbuild.yaml` is the Google Cloud release entrypoint. It verifies Go,
-builds `linux/amd64` and `linux/arm64` with SBOM and maximum provenance,
-publishes an immutable `git-<full-sha>` candidate, runs the Node-free and
-hardened Agent Host smoke tests, and only then promotes SemVer and moving tags.
+`cloudbuild.yaml` is the Google Cloud release entrypoint. Once every release
+gate passes, it verifies Go, builds `linux/amd64` and `linux/arm64` with SBOM and
+maximum provenance, publishes a registry-enforced immutable `git-<full-sha>`
+candidate, resolves its digest, runs the Node-free and hardened Agent Host smoke
+tests against that digest, and only then creates the exact immutable SemVer tag.
+The release rail does not create `latest`, major, or minor moving aliases.
 
 The release infrastructure must provide the separate public `docker-public`
 repository, anonymous Artifact Registry Reader access, a repository-scoped
-Cloud Build writer, and the existing private GitHub connection. Publication is
-fail-closed until the release trigger explicitly sets
-`_CLAUDE_COMMERCIAL_TERMS_ACCEPTED=true` after the applicable Anthropic terms
-have been confirmed. Provider credentials are never embedded in the image.
+Cloud Build writer, registry-level immutable tags, and the existing private
+GitHub connection. Publication fails before build if immutable-tag enforcement
+cannot be proven. A tagged release additionally requires an annotated SemVer
+tag that resolves to the trigger commit and is reachable from the configured
+default branch. Publication is fail-closed until the release trigger explicitly
+sets `_CLAUDE_COMMERCIAL_TERMS_ACCEPTED=true` after the applicable Anthropic
+terms have been confirmed. Provider credentials are never embedded in the
+image.
+
+Before dependency download, Cloud Build, the Dockerfile, GitHub CI, the
+`Container` workflow, and the native workflow all run the same public-Substrate
+gate with `GOWORK=off`. It rejects `v0.0.0`, the zero pseudo-version, every local
+filesystem replacement, and every unapproved fork. A replacement is accepted
+only from the exact public `github.com/pilprod/substrate` module; a direct
+immutable release of canonical `github.com/agent-substrate/substrate` is also
+valid. Personal forks are never a fallback. Dependency download is then forced
+through `proxy.golang.org` with `sum.golang.org` verification and `-mod=readonly`,
+and the exact module and `go.mod` checksums must already be committed in
+`go.sum`; therefore a syntactically plausible but nonexistent pin cannot publish
+anything. The current source is intentionally blocked at this gate.
+
+The GitHub `Container` workflow enforces the same boundary independently.
+After the dependency gate passes, branch, pull-request, and manual runs are
+build-only. It publishes only from an annotated SemVer tag and only when the
+repository variable
+`CLAUDE_COMMERCIAL_TERMS_ACCEPTED=true`. The tag must resolve to the workflow
+commit and that commit must be reachable from the repository default branch.
+Published coordinates are the exact SemVer and full source-SHA tags; there is
+no `latest`, major, or minor moving tag. Existing coordinates, registry lookup
+errors, and any response other than an authoritative missing-manifest result
+fail closed instead of risking an overwrite.
+
+The separate `Native release` workflow builds `local-agent-host`,
+`agent-hostctl`, and `client-local` archives for Linux and macOS on amd64 and
+arm64. Those archives contain no provider CLI or credential, so they do not use
+the Claude image publication gate. The workflow runs with `GOWORK=off`; it
+therefore remains fail-closed until the ExternalSlot Substrate dependency is
+available through an immutable public module version instead of the current
+local development workspace. Native tags have the same annotated-tag,
+tag-to-commit, and default-branch ancestry requirements. Release artifacts are
+checksum-verified after the job boundary, and an existing release or an
+indeterminate GitHub API result blocks publication.
 
 This release image is the BYD Agent Host image; it does not currently build the
 `client-local` binary or claim the managed-runtime image ABI. The managed Docker
@@ -548,10 +664,50 @@ cluster.
 
 ## Development
 
+The commands below are the release-equivalent checks and deliberately fail in
+a standalone checkout while the public Substrate pin is absent. Local
+workspace-backed tests remain useful during integration, but must be reported
+as development-only. The structural gate itself can always be tested without
+fetching Substrate:
+
+```bash
+GOWORK=off GOFLAGS=-mod=readonly go test ./scripts
+./scripts/verify-public-substrate-pin.sh  # currently expected to fail closed
+```
+
 ```bash
 go test ./...
 go vet ./...
 go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
+```
+
+Before promoting a native `kagent-codex-v1` release, build the candidate
+adapter and run the opt-in cross-repository conformance check against the exact
+pinned official Codex binary. The test passes a compiler-shaped canonical v2
+Revision to the real adapter, waits for its
+credential-isolation preflight, completes transport v2 from the host package,
+and verifies the authenticated readiness identity:
+
+```bash
+KAGENT_CODEX_INTEGRATION_BIN=/absolute/path/to/kagent-codex \
+CODEX_INTEGRATION_BIN=/absolute/path/to/codex \
+go test ./internal/managedtransport \
+  -run TestKagentCodexExternalHostConformance -count=1 -v
+```
+
+The `kagent-claude-v1` host contract deliberately ships no Claude executable
+or credential. Build the native adapter separately and authenticate the exact
+owner-selected Claude installation on the client. Publication of any
+Claude-preinstalled container remains blocked by the explicit Anthropic
+commercial-terms gate in the container workflow.
+
+The credential-free cross-repository ABI check uses the real adapter with a
+temporary metadata-only provider stub; it does not read a user's Claude home:
+
+```bash
+KAGENT_CLAUDE_INTEGRATION_BIN=/absolute/path/to/kagent-claude \
+go test ./internal/managedtransport \
+  -run TestKagentClaudeExternalHostConformance -count=1 -v
 ```
 
 See [AGENTS.md](AGENTS.md) for repository rules and [SECURITY.md](SECURITY.md)

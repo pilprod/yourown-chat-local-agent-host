@@ -132,12 +132,21 @@ client-local managed connect \
 
 `connect` is wired for native capacities. It acquires the durable registration
 lease before minting a session and retains that lease across the complete
-Broker stream and post-stream controller `Drain`; only then are the Broker
-client and registration lease released. It opens one outbound session and has
-no automatic reconnect loop. Any terminal stream, binding, or drain result is
-returned to the operator, who must decide whether and when to invoke `connect`
-again. A Docker capacity fails closed in the local runtime-policy binding before
-the Broker connection is opened.
+Broker stream and post-stream controller `Drain`. Before an attempt reaches
+Broker `Ready`, a transient mint or stream failure keeps the lease, waits with
+equal-jitter exponential backoff using a one-second base and thirty-second cap,
+mints a fresh short-lived session grant, and opens a new Connect attempt. Once
+a generation reaches `Ready`, loss of that stream drains its local controllers
+and fails closed with an explicit recovery-unsupported error. Current Substrate
+does not replay the exact existing `Herder.Run` desired state onto a replacement
+generation; automatically reconnecting could therefore advertise a Worker
+whose Actor remains RUNNING in the cluster but has no local process. Protocol
+violations, local binding errors, incomplete cleanup, and Broker `ABORTED`
+generation replacement also fail closed and return to the operator. In
+particular, a replaced client never automatically steals the registration back
+from a second device. The Broker client and registration lease are released
+only on final cancellation or failure. A Docker capacity fails closed in the
+local runtime-policy binding before the Broker connection is opened.
 
 This command wiring is locally implemented and tested. It is not evidence that
 a particular Substrate deployment, kagent integration, or Temporal workflow has
@@ -215,6 +224,7 @@ authority. BYD does not load it. The production native shape is exactly:
     {
       "id": "codex-native",
       "launcher": "native",
+      "runtimeContract": "client-local-v2",
       "image": "registry.example.com/yourown-chat/client-local@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "providerHome": "/absolute/private/path/provider-homes/codex",
       "stopTimeoutSeconds": 45,
@@ -229,7 +239,11 @@ authority. BYD does not load it. The production native shape is exactly:
 }
 ```
 
-Every key shown is required and unknown or duplicate keys are rejected.
+`runtimeContract` is owner-only and accepts exactly `client-local-v2`,
+`kagent-codex-v1`, or `kagent-claude-v1`. It may be omitted only for
+compatibility with existing v1 policy files, in which case it means
+`client-local-v2`. Every other key shown is required and unknown or duplicate
+keys are rejected.
 Capacity IDs must be sorted and must correspond one-for-one with the capacity
 plan; the launchers must also match. `image` is an exact SHA-256-pinned identity
 that the cluster activation must repeat, even for a native process. Executable
@@ -241,6 +255,119 @@ binding, `fixedArgs` must be exactly
 `["managed", "runtime", "serve"]`; `--listen` and the derived loopback address
 are appended by the binder. `readinessPortBase + slot ordinal` must stay within
 the TCP port range and must not collide with another capacity.
+
+The native kagent external-host variants are selected only in the local policy;
+neither the capacity advertisement nor `WorkloadSpec` carries this choice. A
+Codex capacity uses:
+
+```json
+{
+  "id": "codex-native",
+  "launcher": "native",
+  "runtimeContract": "kagent-codex-v1",
+  "image": "registry.example.com/kagent/codex-harness@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "providerHome": "/absolute/private/path/provider-homes/codex",
+  "stopTimeoutSeconds": 45,
+  "native": {
+    "runtimeExecutable": "/absolute/path/to/kagent-codex",
+    "providerExecutable": "/absolute/path/to/codex",
+    "fixedArgs": [],
+    "hostFilesystemAccess": "host-read",
+    "readinessPortBase": 18080
+  }
+}
+```
+
+A Claude capacity uses the same owner-only shape with its own exact adapter,
+provider executable, and isolated authentication home:
+
+```json
+{
+  "id": "claude-native",
+  "launcher": "native",
+  "runtimeContract": "kagent-claude-v1",
+  "image": "registry.example.com/kagent/claude-harness@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "providerHome": "/absolute/private/path/provider-homes/claude",
+  "stopTimeoutSeconds": 45,
+  "native": {
+    "runtimeExecutable": "/absolute/path/to/kagent-claude",
+    "providerExecutable": "/absolute/path/to/claude",
+    "fixedArgs": [],
+    "hostFilesystemAccess": "host-read",
+    "readinessPortBase": 19080
+  }
+}
+```
+
+For either kagent external-host contract `fixedArgs` must be empty and
+`hostFilesystemAccess` must be exactly `host-read`. The latter is deliberate
+owner consent for the complete native activation, even when the Revision has no
+skills: native Codex and Claude retain host reads for owner-selected local tools
+and are not workspace-only. Their generated policies still deny the isolated
+provider credential paths. Omitting this field fails before activation. The
+Docker launcher remains the workspace-isolated boundary, but managed Docker is
+still release-blocked as described below. The owner binding constructs the
+complete direct argv for each activation: `--mode=external-host`, an
+Actor-UID-and-activation-digest-specific `--data-dir`, the fixed per-slot
+workspace and provider home, the derived loopback port, and the exact
+owner-pinned `--codex-bin` or `--claude-bin`. None of those values can be
+supplied by the cluster. A different Actor or activation digest receives a
+different data directory; an exact retry reuses only its own directory. For
+these contracts the derived readiness URL must use the literal IPv4 host
+`127.0.0.1`; `::1` and other loopback spellings fail closed. This tighter rule
+does not change legacy runtime contracts.
+
+The prepared launch ABI creates or verifies an empty regular marker in the
+dedicated per-slot provider home: `.yourown-chat-managed-codex-home` for Codex
+or `.yourown-chat-managed-claude-home` for Claude. It must be owned by the
+current user and mode `0600`; symlinks, non-empty files, and
+shared/group-readable markers fail closed. Each external-host adapter requires
+its matching marker. A general `~/.codex` or `~/.claude` is never selected by
+this binding: `providerHome` is expanded with the slot ID first. The host
+creates or verifies the marker and activation-private data directory before
+starting the pinned adapter; neither path is supplied by the cluster.
+
+The cluster input for either ABI is the shared kagent compiler's strict
+canonical portable v2 document with the matching `runtime`. The host validates
+it unchanged for the locally selected contract, then the external adapter
+translates only typed model/instruction fields into its private driver
+configuration. The Codex adapter also translates the validated
+`reasoningEffort` and `serviceTier`. The adapters themselves fix the expected
+provider CLI version, security policy, event limits, and protocol timeouts. The
+actual adapter and provider executables, argv, workspace, provider home, and
+credentials remain owner policy and never appear in cluster desired state.
+The ExternalSlot WorkloadSpec still permits exactly `KAGENT_CONFIG_JSON` and
+`KAGENT_AGENT_CARD_JSON`. Extra Harness environment, custom API-key providers,
+and all non-empty MCP grants, plugins, and shared-agent declarations fail
+closed. Standalone skills use the same contract for Codex and Claude: each
+source must be a credential-free OCI reference pinned by digest below the exact
+`<runtime-image-repository>/skills/` prefix derived from the owner-pinned
+runtime image. Pulls are anonymous and do not consult Docker config or
+credential helpers. Cluster input cannot select paths, argv, environment, URLs,
+credentials, mutable tags, sibling repositories, or registry-wide authority.
+The host
+accepts the portable v2 model fields emitted by the shared kagent coding-agent
+compiler: Codex effort is limited to
+`none|minimal|low|medium|high|xhigh|max|ultra`, and the only non-empty
+`serviceTier` is `fast`, which becomes the child runtime's fixed fast speed.
+Claude rejects both fields in this ExternalSlot contract. Unknown tiers and
+unknown JSON fields fail before a process or container starts. The host
+adds only its local lifecycle fencing variables. For each prepared
+`kagent-codex-v1` or `kagent-claude-v1` launch it generates two independent
+random 32-byte values,
+encoded as 64 lowercase hexadecimal characters, and passes them as
+`YOUROWN_CHAT_READINESS_TOKEN` and `YOUROWN_CHAT_TRANSPORT_TOKEN`; the values
+must never be equal. The adapter's external listener uses only the decoded
+transport token as the HMAC key for protocol-v2 mutual authentication,
+including for the readiness HTTP connection; the raw token is not sent.
+`/readyz` returns only the readiness token in
+`X-YourOwn-Chat-Readiness-Token`, while Actor ingress also uses only the
+transport token. Ambient values with either environment name are ignored.
+Existing `client-local-v2` native and Docker ABIs retain their single-token
+behavior and do not receive the new transport environment variable. The child
+does not inherit ambient `OPENAI_API_KEY`, `CODEX_ACCESS_TOKEN`,
+`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`,
+`CODEX_HOME`, `CODEX_BIN`, `CLAUDE_CONFIG_DIR`, or `CLAUDE_BIN`.
 
 The v1 parser also defines an exact Docker variant, replacing `native` with:
 
@@ -280,7 +407,9 @@ browser callback flow and the file/keyring behavior are documented by
 [OpenAI](https://learn.chatgpt.com/docs/auth). On a headless device, the owner
 may explicitly append `--device-auth`; it invokes `codex login --device-auth`,
 which OpenAI documents as a beta flow. The command does not infer headless mode
-or enable device auth automatically.
+or enable device auth automatically. In the ordinary browser callback flow the
+redirect can finish login automatically, so no separate code is shown or
+entered.
 
 The login child receives the operator's terminal streams directly. It permits
 only validated `CODEX_CA_CERTIFICATE`, `SSL_CERT_FILE`, and `SSL_CERT_DIR` paths,
@@ -312,10 +441,31 @@ commercial terms remain a separate release gate. See Anthropic's
 [team authentication guidance](https://code.claude.com/docs/en/team).
 
 Provider stdout and stderr remain attached to the terminal and are never
-captured, parsed, or included in returned errors. The host validates only
-prepared directory and executable metadata and never enumerates or opens the
-provider-home contents. `CODEX_HOME/auth.json` contains access tokens and must
-remain a password-equivalent mode-`0600` secret: never inspect, commit, copy,
+captured, parsed, or included in returned errors. Before provider startup the
+command takes the same exclusive slot lifecycle lock as the runtime and pins
+the exact provider-home inode. After success, provider failure, or a fully
+cleaned cancellation, it kills any surviving process-group descendants before
+resealing that inode and waits until the process group has disappeared.
+Read/execute widening such as `0755` is repaired to
+`0700`; group/other write access is contained but taints the login, suppresses
+the kagent ownership marker, and fails closed. Path/parent replacement, symlinked
+or hard-linked markers, and concurrent runtime ownership are rejected.
+
+If process-group exit cannot be proven, the command makes the owner-only
+`.managed-runtime-slot.lock` non-empty before releasing its advisory lock.
+Every later runtime or provider-login acquisition treats that durable state as
+quarantine and fails closed. The device owner must first prove no provider
+descendants remain and verify the provider home, then remove that exact lock
+file before retrying. The advisory lock coordinates cooperating client-local
+processes; because the exact owner-pinned provider executable runs as the same
+OS user, a malicious same-UID binary requires a separate sandbox or OS-user
+boundary and is not contained by filesystem advisory locking alone.
+
+The host never enumerates or opens credential or provider-owned files. It only
+creates or validates the contract's fixed empty ownership marker relative to
+the pinned provider-home descriptor. `CODEX_HOME/auth.json` contains access
+tokens and must remain a password-equivalent mode-`0600` secret: never
+inspect, commit, copy,
 log, paste into a ticket, or share it. The controller later exposes only the
 selected provider home to its provider process; it never performs OAuth, copies
 a login, or shares a file-backed provider home between replicas. Missing,
@@ -389,6 +539,17 @@ cluster-neutral TLS transport contract, not a tunnel-vendor integration. Both
 the cluster profile and capacity config must be owner-only, stable, regular
 non-symlink files below safe parent directories.
 
+For production, `brokerEndpoint` names a stable cluster TLS endpoint on a load
+balancer or a dedicated authenticated gateway listener. A `kubectl
+port-forward` can be useful for an isolated test but is not part of the runtime
+contract and cannot provide session durability. If the endpoint is an IP or an
+internal load-balancer address, set the DNS-only `serverName` to the certificate
+identity. The client uses that same verified name as HTTP/2 `:authority`, so TLS
+does not authenticate one virtual host while gRPC is routed as another. A
+gateway in front of the Broker must support end-to-end bidirectional gRPC and
+must not forward its own user identity in place of the Broker's scoped Bearer
+credential.
+
 The managed Broker transport derives `host:port`, the verified TLS server name,
 and a fresh TLS configuration directly from that normalized profile. It always
 requires server-authenticated TLS 1.2 or newer. `system-roots` delegates only
@@ -397,6 +558,12 @@ from the validated bundle. Returned TLS values do not alias the trusted profile,
 and transport formatting/JSON paths redact the endpoint, SNI, and trust
 material. The connection value itself carries no credential; the Broker
 adapter adds short-lived credentials only as gRPC authorization metadata.
+Profile, transport, TLS, and grant values refuse generic JSON serialization and
+redact formatting; reconnect errors retain only local sentinels and canonical
+gRPC status codes, never endpoint, SNI, CA bytes, peer status text, or token
+material. Inline CA certificates are trust anchors rather than provider
+credentials, but the complete profile is still stored and read as an owner-only
+file because it may reveal private topology.
 
 `client-local` connects only to the Substrate Broker described by that profile;
 it does not expose a Temporal endpoint or accept a direct Temporal connection.
@@ -412,17 +579,27 @@ changing the trusted endpoint, SNI, CA, or enrollment policy requires an
 explicit re-enrollment/recovery decision. Minted sessions must repeat the exact
 persisted policy or the client destroys the session grant and fails closed.
 
-`client-local managed connect` sends a sorted protocol-v2 `ConnectHello`,
+`client-local managed connect` sends a sorted protocol-v3 `ConnectHello`,
 consumes one short-lived session grant, and serves broker-opened
 `EXECUTION_GRPC` and `ACTOR_INGRESS` channels through bounded,
-generation-fenced byte transports. The local Herder accepts only digest-pinned,
+generation-fenced byte transports. Protocol v3 also permits only the client to
+open `ACTOR_EGRESS`: each channel creates a fresh ECDSA P-256 key in memory,
+sends a key-only bounded CSR, validates the returned leaf-first certificate
+chain against that key and the exact active Actor/registration/slot/generation,
+and performs mTLS over the accepted multiplexed channel with the server-supplied
+SNI and CA-only trust bundle. Protocol v2 cannot establish Actor egress. The
+local Herder accepts only digest-pinned,
 command-free Codex/Claude workload specs with the two declarative kagent JSON
 values; snapshot operations are explicitly unsupported. After Broker `Ready`,
 the production binding uses its exact `session_generation` to construct every
 advertised native slot controller and installs both acceptors. Stream shutdown
 cancels active channels and drains those controllers before `connect` returns.
-There is deliberately no automatic reconnect or generation rollover inside one
-invocation.
+Before `Ready`, transient startup failures retry with a fresh session grant and
+equal-jitter exponential backoff. After `Ready`, even a transient stream loss is
+terminal after drain until the cluster can replay the exact existing Run onto a
+new generation. The command also does not retry protocol, binding, cleanup, or
+replacement failures. Broker `ABORTED` means a newer client already owns the
+registration, so reconnecting automatically would fence that client in a loop.
 
 The internal managed runtime controller now provides the launcher boundary
 behind that Herder. It is bound to one advertised slot and one provider-session
@@ -431,12 +608,14 @@ different Actor or activation cannot affect the active runtime. An exact Run
 retry rechecks native liveness or the exact Docker state, nonce, and readiness;
 an exited container is never reported as running. A start is not
 accepted until the fixed loopback `/readyz` endpoint succeeds within 30
-seconds and echoes the random per-launch nonce in
+seconds and echoes the random per-launch readiness nonce in
 `X-YourOwn-Chat-Readiness-Token`; an unrelated or stale loopback service cannot
 commit readiness. Every readiness TCP connection writes the mandatory managed
-transport preamble before HTTP bytes, so an unauthenticated caller cannot reach
-the readiness handler. The generation value is the Broker Ready
-`session_generation`, never a local process counter. Production
+transport authentication frame before HTTP bytes. For `kagent-codex-v1` and
+`kagent-claude-v1` that frame is the protocol-v2 challenge and client proof
+keyed by the independent transport token rather than the readiness token, and
+HTTP is withheld until the server proof succeeds. The generation value is the
+Broker Ready `session_generation`, never a local process counter. Production
 `managed connect` constructs the controllers only after Ready supplies that
 generation, and its session-owned shutdown callback calls `Drain` before the
 registration lease is released. An owner-only advisory lock serializes the slot
@@ -445,6 +624,19 @@ does not release it, while Drain permanently fences new starts and releases it.
 Docker controller code also removes exactly labelled older generations before a
 new launch, although the production connection binding currently rejects
 Docker capacities.
+
+For kagent external native activations, the controller exposes the authenticated
+Actor-egress dialer only through an activation-scoped HTTP CONNECT proxy bound
+to `127.0.0.1` with a random in-memory Basic credential. The proxy URL is
+injected into the launched process's uppercase and lowercase standard proxy
+variables; inherited proxy values are replaced and loopback remains in
+`NO_PROXY`. CONNECT authorities are strictly canonicalized while preserving
+cluster DNS names such as `service.namespace.svc:443`; resolution and routing
+remain the cluster gateway's responsibility. Unsupported plain HTTP proxy
+requests, missing credentials, malformed authorities, rejected channels,
+certificate/key or Actor mismatches, and TLS failures all fail closed without
+reflecting peer details. Closing the activation closes the listener and every
+tracked tunnel. Docker behavior is unchanged by this native-only path.
 
 Terminate validates the complete immutable WorkloadSpec projection as
 strictly as Run. A fresh Herder process never treats `current == nil` as proof
@@ -457,20 +649,81 @@ a durable process identity/supervisor exists.
 For `native`, the local owner maps one digest-pinned workload image identity to
 one absolute executable, fixed argv, workspace, private provider homes, and a
 fixed loopback readiness URL. The executable is invoked directly, without a
-shell, and termination targets its complete process group. Native CPU or memory
+shell, and termination targets its complete process group. The controller does
+not release the shared slot lock until the direct child and its process group
+are both proven gone; an unprovable group exit durably quarantines the slot so
+another runtime or provider login cannot reuse it. Native CPU or memory
 limits are rejected because this launcher does not yet enforce them. The slot,
 workspace, and provider-home directories must be owned by the current user,
 must not be group/world writable, and must have a safe parent chain. The
 selected provider identity must already be authorized by the owner; the
 controller neither performs OAuth nor copies credentials. Codex uses its
 file-backed private home, Linux Claude uses its config-home credential file,
-and macOS Claude uses the current user's shared Keychain identity. Only the
-selected provider home is exposed to the child. A host-process crash
+and macOS Claude uses the current user's shared Keychain identity. The selected
+provider home is the only authentication home supplied by the controller, but
+the explicitly consented native process otherwise retains the OS account's
+host-readable view for local tools. A host-process crash
 can still leave a native child group without a durable, safely verifiable
 owner lease; managed native launch is therefore not restart-safe until that
 lease/supervisor contract is implemented. The loopback nonce prevents a new
 controller from falsely accepting the orphan as its own, but does not terminate
-it.
+it. Darwin and Linux expose only a numeric process-group ID, not a
+generation-stable group handle. If the direct child has already been reaped and
+its original group was already empty, that number can theoretically be reused
+before post-exit cleanup; the current runner cannot distinguish that reuse
+atomically. Quarantine prevents unsafe slot reuse after unprovable cleanup, but
+isolating unrelated same-UID workloads still requires an OS boundary or a
+future durable supervisor that keeps stable process identity through cleanup.
+
+Both kagent external-host contracts are enabled on Linux and macOS. Windows and
+unrecognized host platforms return `ErrKagentExternalPlatform` before
+activation directory/marker preparation or process start. Codex subscription
+authentication remains in the dedicated
+per-slot `CODEX_HOME/auth.json`; it is never copied into the workspace or
+cluster state. The pinned adapter's `adapter.New` must run the official Codex
+external-host `--check` before returning a driver and before listener bind or
+readiness. The check uses a generated named permission profile, proves that a
+workspace write succeeds, and proves that both direct and workspace-symlink
+reads of `auth.json` are denied. The validated Codex 0.151.0 implementation
+passes this check. A configured exact Codex version that cannot prove the same
+properties exits before readiness. The Claude adapter checks the exact pinned
+CLI version and `claude auth status`, disables project/user/local settings and
+hooks, refuses permission-bypass mode, and requires Claude's OS sandbox to
+start with unsandboxed commands disabled. The generated policy denies both
+built-in and shell access to the isolated `CLAUDE_CONFIG_DIR`; on Linux its
+private `.credentials.json` must already exist, while macOS retains the shared
+Keychain limitation described above. The host has no bypass: it commits either
+runtime only after authenticated `/readyz`, and terminates a child whose
+preflight exits or never binds readiness.
+
+Token separation alone would not provide server identity: a one-way v1
+preamble sends a client credential to whichever process owns the fixed port.
+Both kagent external-host contracts therefore require transport protocol v2.
+For every connection the host generates a fresh 32-byte client nonce and sends
+only
+`KAGENT-MANAGED-RUNTIME/2 HELLO <clientNonce64>\n`. The adapter generates its
+own fresh 32-byte server nonce and replies with
+`KAGENT-MANAGED-RUNTIME/2 CHALLENGE <serverNonce64> <serverMac64>\n`, where
+`serverMac` is HMAC-SHA256 over ASCII
+`server:<clientNonce64>:<serverNonce64>`. Only after constant-time verification
+of that proof does the host send
+`KAGENT-MANAGED-RUNTIME/2 PROOF <clientMac64>\n`, with HMAC-SHA256 over ASCII
+`client:<clientNonce64>:<serverNonce64>`. The HMAC key is the 32 bytes decoded
+from the 64-hex transport token; the raw token is never sent. The adapter
+verifies the client proof before exposing HTTP/A2A bytes. Framing and
+lowercase-hex lengths are exact, and handshake deadlines are bounded. A fake
+listener never receives a client proof before proving the key, and replaying a
+captured client transcript fails against the adapter's fresh server nonce
+without requiring a replay cache. The host rejects a v1 route for this contract
+before dialing. Legacy contracts continue to use v1.
+
+The same lifecycle, slot lock, process-group, filesystem, and readiness rules
+apply with the owner-pinned `kagent-codex` or `kagent-claude` adapter replacing
+the legacy `client-local managed runtime serve` child. The config validator and
+launch
+argument builder remain separate from the legacy v2 path, so the new contract
+does not broaden the BYD or legacy managed runtime surfaces. Token-domain
+separation is paired with per-connection transport-v2 server proof.
 
 For `docker`, the activation image must exactly equal the owner's single
 digest-pinned image mapping, and that exact digest must already exist in the
@@ -603,3 +856,16 @@ It accepts one canonical credential with an optional terminal LF or CRLF, does
 not accept credentials through argv or environment variables, and never
 deletes the source file implicitly. `client-local managed enroll` is the only
 CLI path that consumes that value and passes it to the real Substrate Broker.
+
+Native and container publication are independently blocked while `go.mod`
+contains `github.com/agent-substrate/substrate v0.0.0`. Every CI, Cloud Build,
+Dockerfile, container-release, and native-release rail disables workspace mode,
+rejects local replacements, and requires dependency resolution from the public
+Go proxy with checksum-database verification and exact committed `go.sum`
+entries before any build or publication. The only replacement path accepted by
+the gate is the exact public `github.com/pilprod/substrate` module; a direct
+immutable canonical `github.com/agent-substrate/substrate` release is also
+valid. Personal forks are rejected.
+An external development `go.work` can validate integration code locally, but it
+cannot satisfy this release gate and must never be presented as standalone or
+release verification.
