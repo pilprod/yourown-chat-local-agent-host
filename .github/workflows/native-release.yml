@@ -1,0 +1,214 @@
+name: Native release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GOFLAGS: -mod=readonly
+      GOWORK: "off"
+      GOPROXY: https://proxy.golang.org
+      GOSUMDB: sum.golang.org
+      GOPRIVATE: ""
+      GONOPROXY: ""
+      GONOSUMDB: ""
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out the tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify immutable source and public dependencies
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          [[ "$(git cat-file -t "${GITHUB_REF}")" == "tag" ]] || {
+            echo "native releases require an annotated tag" >&2
+            exit 1
+          }
+          [[ "$(git rev-parse "${GITHUB_REF}^{commit}")" == "${GITHUB_SHA}" ]]
+          git merge-base --is-ancestor \
+            "${GITHUB_SHA}" "refs/remotes/origin/${DEFAULT_BRANCH}" || {
+            echo "native releases require a commit reachable from the default branch" >&2
+            exit 1
+          }
+          go test ./scripts
+          ./scripts/verify-public-substrate-pin.sh --resolve-public
+          [[ "$(gh api "repos/${GITHUB_REPOSITORY}/immutable-releases" --jq '.enabled')" == "true" ]] || {
+            echo "GitHub immutable releases must be enabled before publishing native artifacts" >&2
+            exit 1
+          }
+          go mod download
+          go mod verify
+
+      - name: Test release source
+        run: |
+          go test ./...
+          go test -race ./internal/managedtransport ./internal/managedruntime
+          go vet ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
+
+      - name: Build Node-free native archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          package_archives() {
+            local output_directory="$1"
+            local staging_root="$2"
+            mkdir -p "${output_directory}" "${staging_root}"
+            for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+              local os="${target%/*}"
+              local arch="${target#*/}"
+              local archive="yourown-chat-local-agent-host-${os}-${arch}"
+              local stage="${staging_root}/${archive}"
+              mkdir -p "${stage}"
+              for command in local-agent-host agent-hostctl client-local; do
+                CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" \
+                  go build -trimpath -buildvcs=false -ldflags="-s -w" \
+                    -o "${stage}/${command}" "./cmd/${command}"
+              done
+              cp README.md SECURITY.md "${stage}/"
+              tar -C "${staging_root}" \
+                --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+                -cf - "${archive}" | gzip -n > "${output_directory}/${archive}.tar.gz"
+            done
+            (cd "${output_directory}" && sha256sum ./*.tar.gz > SHA256SUMS)
+          }
+
+          rm -rf dist dist-reproducibility-check \
+            "${RUNNER_TEMP}/native-release-stage" \
+            "${RUNNER_TEMP}/native-release-stage-reproducibility-check"
+          package_archives dist "${RUNNER_TEMP}/native-release-stage"
+          package_archives dist-reproducibility-check \
+            "${RUNNER_TEMP}/native-release-stage-reproducibility-check"
+          diff -u dist/SHA256SUMS dist-reproducibility-check/SHA256SUMS
+          rm -rf dist-reproducibility-check \
+            "${RUNNER_TEMP}/native-release-stage-reproducibility-check"
+          jq -n \
+            --arg schemaVersion "1" \
+            --arg tag "${GITHUB_REF_NAME}" \
+            --arg sourceCommit "${GITHUB_SHA}" \
+            '{
+              schemaVersion: ($schemaVersion | tonumber),
+              tag: $tag,
+              sourceCommit: $sourceCommit,
+              includesProviderCLIs: false,
+              supportedHosts: [
+                "linux/amd64",
+                "linux/arm64",
+                "darwin/amd64",
+                "darwin/arm64"
+              ]
+            }' > dist/release-evidence.json
+          sha256sum dist/release-evidence.json > dist/release-evidence.json.sha256
+
+      - name: Attest native archives
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+      - name: Upload native release artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: native-release-${{ github.sha }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download native release artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: native-release-${{ github.sha }}
+          path: dist
+
+      - name: Refuse to overwrite an existing release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          sha256sum --check dist/SHA256SUMS
+          sha256sum --check dist/release-evidence.json.sha256
+          status="$(
+            curl --silent --show-error \
+              --output "${RUNNER_TEMP}/github-release-check" \
+              --write-out '%{http_code}' \
+              --header "Authorization: Bearer ${GH_TOKEN}" \
+              --header 'Accept: application/vnd.github+json' \
+              --header 'X-GitHub-Api-Version: 2022-11-28' \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}"
+          )" || {
+            echo "could not prove that the GitHub release coordinate is absent" >&2
+            exit 1
+          }
+          case "${status}" in
+            404) ;;
+            200)
+              echo "refusing to overwrite GitHub release ${GITHUB_REF_NAME}" >&2
+              exit 1
+              ;;
+            *)
+              echo "could not prove that the GitHub release coordinate is absent (API status ${status})" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Create draft native release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" \
+            --draft \
+            --verify-tag \
+            --title "YourOwn.Chat Local Agent Host ${GITHUB_REF_NAME}" \
+            --notes "Node-free host and control binaries. Codex and Claude executables and credentials are deliberately not bundled."
+
+      - name: Upload native release artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release upload "${GITHUB_REF_NAME}" dist/*
+
+      - name: Publish immutable native release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release edit "${GITHUB_REF_NAME}" --draft=false

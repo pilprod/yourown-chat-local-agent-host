@@ -14,19 +14,20 @@ import (
 )
 
 type Config struct {
-	ListenAddress        string
-	PublicBaseURL        string
-	BearerToken          string
-	InstanceID           string
-	Workspace            string
-	StateFile            string
-	TurnTimeout          time.Duration
-	CodexBinary          string
-	CodexSandbox         string
-	CodexAllowedModels   []string
-	ClaudeBinary         string
-	ClaudePermissionMode string
-	ClaudeAllowedModels  []string
+	ListenAddress               string
+	PublicBaseURL               string
+	BearerToken                 string
+	InstanceID                  string
+	Workspace                   string
+	StateFile                   string
+	TurnTimeout                 time.Duration
+	CodexBinary                 string
+	CodexSandbox                string
+	CodexAllowedModels          []string
+	managedCodexFileCredentials bool
+	ClaudeBinary                string
+	ClaudePermissionMode        string
+	ClaudeAllowedModels         []string
 }
 
 func LoadConfig() (Config, error) {
