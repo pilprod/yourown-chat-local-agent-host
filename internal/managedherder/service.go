@@ -19,6 +19,8 @@ import (
 
 	"github.com/agent-substrate/substrate/pkg/proto/ateletpb"
 	"github.com/google/uuid"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedconfig"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimecontract"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -104,6 +106,7 @@ type Service struct {
 	ateletpb.UnimplementedAteomHerderServer
 
 	runtime    materialize.Provider
+	contract   managedruntimecontract.Contract
 	controller RuntimeController
 
 	mu         sync.Mutex
@@ -113,13 +116,27 @@ type Service struct {
 
 // NewService creates one slot-local AteomHerder endpoint.
 func NewService(runtime materialize.Provider, controller RuntimeController) (*Service, error) {
+	return NewServiceWithContract(runtime, managedruntimecontract.ClientLocalV2, controller)
+}
+
+// NewServiceWithContract binds config validation to the owner-selected local
+// runtime ABI. WorkloadSpec cannot choose or override this value.
+func NewServiceWithContract(runtime materialize.Provider, contract managedruntimecontract.Contract, controller RuntimeController) (*Service, error) {
 	if runtime != materialize.ProviderCodex && runtime != materialize.ProviderClaude {
 		return nil, fmt.Errorf("managed ExternalSlot runtime must be codex or claude")
+	}
+	normalized, err := managedruntimecontract.Normalize(contract)
+	if err != nil {
+		return nil, err
+	}
+	if (normalized == managedruntimecontract.KagentCodexV1 && runtime != materialize.ProviderCodex) ||
+		(normalized == managedruntimecontract.KagentClaudeV1 && runtime != materialize.ProviderClaude) {
+		return nil, fmt.Errorf("managed kagent external contract does not match the selected runtime")
 	}
 	if controller == nil {
 		return nil, fmt.Errorf("managed ExternalSlot runtime controller is required")
 	}
-	return &Service{runtime: runtime, controller: controller}, nil
+	return &Service{runtime: runtime, contract: normalized, controller: controller}, nil
 }
 
 // Run cold-starts one Actor. An exact retry is idempotent; a slot cannot be
@@ -128,7 +145,7 @@ func (service *Service) Run(ctx context.Context, request *ateletpb.RunRequest) (
 	if service == nil || service.controller == nil {
 		return nil, status.Error(codes.FailedPrecondition, "managed ExternalSlot service is unavailable")
 	}
-	activation, err := activationFromRun(request, service.runtime)
+	activation, err := activationFromRunForContract(request, service.runtime, service.contract)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "invalid managed ExternalSlot Run request")
 	}
@@ -176,7 +193,7 @@ func (service *Service) Terminate(ctx context.Context, request *ateletpb.Termina
 	if service == nil || service.controller == nil {
 		return nil, status.Error(codes.FailedPrecondition, "managed ExternalSlot service is unavailable")
 	}
-	activation, err := activationFromTerminate(request, service.runtime)
+	activation, err := activationFromTerminateForContract(request, service.runtime, service.contract)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "invalid managed ExternalSlot Terminate request")
 	}
@@ -226,27 +243,35 @@ func (service *Service) UploadPausedCheckpoint(context.Context, *ateletpb.Upload
 }
 
 func activationFromRun(request *ateletpb.RunRequest, expected materialize.Provider) (Activation, error) {
+	return activationFromRunForContract(request, expected, managedruntimecontract.ClientLocalV2)
+}
+
+func activationFromRunForContract(request *ateletpb.RunRequest, expected materialize.Provider, contract managedruntimecontract.Contract) (Activation, error) {
 	if request == nil || hasUnknownProtoFields(request) || request.GetSandboxAssets() != nil || request.GetEgressGateway() != nil {
 		return Activation{}, fmt.Errorf("cold external Run without sandbox or egress gateway is required")
 	}
 	return activationFromSpec(
 		request.GetTargetAteomUid(), request.GetAtespace(), request.GetActorName(), request.GetActorUid(),
 		request.GetActorTemplateNamespace(), request.GetActorTemplateName(), request.GetSpec(),
-		request.GetCpuMilli(), request.GetMemoryBytes(), expected,
+		request.GetCpuMilli(), request.GetMemoryBytes(), expected, contract,
 	)
 }
 
 func activationFromTerminate(request *ateletpb.TerminateRequest, expected materialize.Provider) (Activation, error) {
+	return activationFromTerminateForContract(request, expected, managedruntimecontract.ClientLocalV2)
+}
+
+func activationFromTerminateForContract(request *ateletpb.TerminateRequest, expected materialize.Provider, contract managedruntimecontract.Contract) (Activation, error) {
 	if request == nil || hasUnknownProtoFields(request) {
 		return Activation{}, fmt.Errorf("termination request is required")
 	}
 	return activationFromSpec(
 		request.GetTargetAteomUid(), request.GetAtespace(), request.GetActorName(), request.GetActorUid(),
-		request.GetActorTemplateNamespace(), request.GetActorTemplateName(), request.GetSpec(), 0, 0, expected,
+		request.GetActorTemplateNamespace(), request.GetActorTemplateName(), request.GetSpec(), 0, 0, expected, contract,
 	)
 }
 
-func activationFromSpec(targetUID, atespace, actorName, actorUID, templateNamespace, templateName string, spec *ateletpb.WorkloadSpec, cpuMillis, memoryBytes int64, expected materialize.Provider) (Activation, error) {
+func activationFromSpec(targetUID, atespace, actorName, actorUID, templateNamespace, templateName string, spec *ateletpb.WorkloadSpec, cpuMillis, memoryBytes int64, expected materialize.Provider, contract managedruntimecontract.Contract) (Activation, error) {
 	identity := Activation{
 		TargetWorkerUID: targetUID, Atespace: atespace, ActorName: actorName, ActorUID: actorUID,
 		TemplateNamespace: templateNamespace, TemplateName: templateName, Runtime: expected,
@@ -287,9 +312,9 @@ func activationFromSpec(targetUID, atespace, actorName, actorUID, templateNamesp
 	}
 	configJSON := []byte(environment[configEnvironmentName])
 	cardJSON := []byte(environment[cardEnvironmentName])
-	runtime, err := validatePortableConfig(configJSON)
+	runtime, err := validateRuntimeConfig(configJSON, expected, contract)
 	if err != nil || runtime != expected {
-		return Activation{}, fmt.Errorf("portable coding config does not match the owner-selected runtime")
+		return Activation{}, fmt.Errorf("coding config does not match the owner-selected runtime contract")
 	}
 	if err := validateAgentCard(cardJSON); err != nil {
 		return Activation{}, err
@@ -313,6 +338,35 @@ func activationFromSpec(targetUID, atespace, actorName, actorUID, templateNamesp
 	}
 	activation.terminationDigest = terminationDigest
 	return activation, nil
+}
+
+func validateRuntimeConfig(raw []byte, expected materialize.Provider, contract managedruntimecontract.Contract) (materialize.Provider, error) {
+	normalized, err := managedruntimecontract.Normalize(contract)
+	if err != nil {
+		return "", err
+	}
+	switch normalized {
+	case managedruntimecontract.ClientLocalV2:
+		return validatePortableConfig(raw)
+	case managedruntimecontract.KagentCodexV1:
+		if expected != materialize.ProviderCodex {
+			return "", fmt.Errorf("kagent Codex config requires the codex runtime")
+		}
+		if err := managedconfig.ValidateKagentCodexPortableV2(raw); err != nil {
+			return "", err
+		}
+		return materialize.ProviderCodex, nil
+	case managedruntimecontract.KagentClaudeV1:
+		if expected != materialize.ProviderClaude {
+			return "", fmt.Errorf("kagent Claude config requires the claude runtime")
+		}
+		if err := managedconfig.ValidateKagentClaudePortableV2(raw); err != nil {
+			return "", err
+		}
+		return materialize.ProviderClaude, nil
+	default:
+		return "", fmt.Errorf("managed runtime contract is unsupported")
+	}
 }
 
 type reflectedProtoMessage interface {

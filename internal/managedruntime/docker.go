@@ -38,7 +38,6 @@ const (
 	policyLabel                = "dev.yourown-chat.policy"
 	readinessLabel             = "dev.yourown-chat.readiness-sha256"
 	readinessContainer         = "8081/tcp"
-	readinessEnvName           = "YOUROWN_CHAT_READINESS_TOKEN"
 	uncertainCreateReconcile   = 500 * time.Millisecond
 )
 
@@ -253,7 +252,9 @@ func (launcher *dockerLauncher) Start(ctx context.Context, activation managedher
 	}
 	readyCtx, cancel := readinessContext(ctx)
 	defer cancel()
-	if err := launcher.probe.Wait(readyCtx, ReadinessExpectation{Endpoint: endpoint, Token: readinessToken}); err != nil {
+	if err := launcher.probe.Wait(readyCtx, ReadinessExpectation{
+		Endpoint: endpoint, ReadinessToken: readinessToken, TransportToken: readinessToken,
+	}); err != nil {
 		return failedDockerStart(instance, fmt.Errorf("managed Docker runtime readiness failed: %w", err))
 	}
 	if err := launcher.verifyDockerInput(activation, readinessToken, false); err != nil {
@@ -1000,7 +1001,9 @@ func (instance *dockerInstance) Check(ctx context.Context) error {
 	}
 	readyCtx, cancel := readinessContext(ctx)
 	defer cancel()
-	if err := instance.launcher.probe.Wait(readyCtx, ReadinessExpectation{Endpoint: endpoint, Token: instance.readinessToken}); err != nil {
+	if err := instance.launcher.probe.Wait(readyCtx, ReadinessExpectation{
+		Endpoint: endpoint, ReadinessToken: instance.readinessToken, TransportToken: instance.readinessToken,
+	}); err != nil {
 		return fmt.Errorf("managed Docker runtime readiness recheck failed: %w", err)
 	}
 	return nil
@@ -1009,7 +1012,7 @@ func (instance *dockerInstance) Check(ctx context.Context) error {
 func (instance *dockerInstance) Route() runtimeRoute {
 	return runtimeRoute{
 		slotID: instance.launcher.config.SlotID, generation: instance.launcher.config.Generation,
-		activation: instance.activation.Digest(), endpoint: instance.endpoint, token: instance.readinessToken,
+		activation: instance.activation.Digest(), endpoint: instance.endpoint, transportToken: instance.readinessToken,
 	}
 }
 

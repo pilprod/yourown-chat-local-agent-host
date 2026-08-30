@@ -15,6 +15,7 @@ import (
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntime"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/substrateclient"
 )
 
 type fakeController struct {
@@ -45,7 +46,7 @@ func TestFactoryBindsExactPostReadyGenerationAndAcceptors(t *testing.T) {
 			t.Fatalf("generation = %d", generation)
 		}
 		return bindingTestConfigs(plan, generation), nil
-	}, func(config managedruntime.Config) (RuntimeController, error) {
+	}, func(config managedruntime.Config, _ substrateclient.ActorEgressDialer) (RuntimeController, error) {
 		if config.SlotID != plan.Slots[constructed].ID {
 			t.Fatalf("constructed slot = %q", config.SlotID)
 		}
@@ -56,7 +57,7 @@ func TestFactoryBindsExactPostReadyGenerationAndAcceptors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	binding, err := factory(context.Background(), 47)
+	binding, err := factory(context.Background(), 47, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +83,7 @@ func TestFactoryReturnsCleanupForPartialConstruction(t *testing.T) {
 	constructed := 0
 	factory, err := NewFactory(plan, func(generation uint64) ([]managedruntime.Config, error) {
 		return bindingTestConfigs(plan, generation), nil
-	}, func(managedruntime.Config) (RuntimeController, error) {
+	}, func(managedruntime.Config, substrateclient.ActorEgressDialer) (RuntimeController, error) {
 		constructed++
 		if constructed == 2 {
 			return nil, errors.New("private executable path")
@@ -92,7 +93,7 @@ func TestFactoryReturnsCleanupForPartialConstruction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	binding, err := factory(context.Background(), 9)
+	binding, err := factory(context.Background(), 9, nil)
 	if err == nil || binding.Shutdown == nil || strings.Contains(err.Error(), "private executable path") {
 		t.Fatalf("partial factory result = %#v, %v", binding, err)
 	}
@@ -118,14 +119,14 @@ func TestFactoryRejectsPolicyThatChangesOwnerPlan(t *testing.T) {
 			configs := bindingTestConfigs(plan, generation)
 			mutate(configs)
 			return configs, nil
-		}, func(managedruntime.Config) (RuntimeController, error) {
+		}, func(managedruntime.Config, substrateclient.ActorEgressDialer) (RuntimeController, error) {
 			t.Fatal("controller constructed for changed owner plan")
 			return nil, nil
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := factory(context.Background(), 7); err == nil {
+		if _, err := factory(context.Background(), 7, nil); err == nil {
 			t.Fatal("factory accepted policy that changed the owner plan")
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managed"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimecontract"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimepolicy"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
@@ -37,7 +38,7 @@ func TestRuntimeConfigBinderFreezesExactNativeOwnerPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	slot := bound.Slots[0]
-	if config.SlotID != slot.ID || config.Generation != 17 || config.Runtime != slot.Runtime || config.Launcher != runner.ModeNative ||
+	if config.SlotID != slot.ID || config.Generation != 17 || config.Runtime != slot.Runtime || config.RuntimeContract != managedruntimecontract.ClientLocalV2 || config.Launcher != runner.ModeNative ||
 		config.SlotDirectory != slot.SlotDirectory || config.Workspace != slot.WorkspaceDirectory || config.Native.Image != slot.Image ||
 		config.Native.Executable != slot.Native.RuntimeExecutable || config.Native.ProviderExecutable != slot.Native.ProviderExecutable ||
 		config.Native.ProviderHome != slot.ProviderHome || config.Native.ReadinessURL != slot.Native.ReadinessURL || config.Native.StopTimeout != slot.StopTimeout {
@@ -55,6 +56,27 @@ func TestRuntimeConfigBinderFreezesExactNativeOwnerPolicy(t *testing.T) {
 	}
 	if second[0].Generation != 18 || !reflect.DeepEqual(second[0].Native.Arguments, wantArguments) {
 		t.Fatalf("reused binder aliased prior result: %#v", second[0])
+	}
+}
+
+func TestRuntimeConfigBinderConstructsKagentCodexOwnerABIWithoutPolicyArgv(t *testing.T) {
+	policy, plan := nativePolicyAndPlanForTest()
+	policy.Capacities[0].RuntimeContract = managedruntimecontract.KagentCodexV1
+	policy.Capacities[0].Native.RuntimeExecutable = "/opt/kagent/kagent-codex"
+	policy.Capacities[0].Native.FixedArgs = []string{}
+	policy.Capacities[0].Native.HostFilesystemAccess = managedruntimepolicy.HostFilesystemAccessRead
+	binder, err := NewRuntimeConfigBinder(policy, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configs, err := binder(23)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(configs) != 1 || configs[0].RuntimeContract != managedruntimecontract.KagentCodexV1 ||
+		configs[0].Native.Executable != "/opt/kagent/kagent-codex" || configs[0].Native.ProviderExecutable != "/opt/codex/codex" ||
+		configs[0].Native.Arguments != nil {
+		t.Fatalf("kagent Codex runtime config = %#v", configs)
 	}
 }
 

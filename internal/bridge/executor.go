@@ -52,14 +52,10 @@ func (e *agentExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestConte
 		return e.fail(ctx, reqCtx, queue, "invalid execution profile: "+err.Error())
 	}
 	if e.fixed != nil {
-		if profilePresent && (requestedOptions.Model != "" || requestedOptions.Effort != "") {
-			return e.fail(ctx, reqCtx, queue, "model and effort are controlled by the managed kagent revision")
+		if profilePresent && (requestedOptions.Model != "" || requestedOptions.Effort != "" || requestedOptions.Speed != "") {
+			return e.fail(ctx, reqCtx, queue, "model, effort, and speed are controlled by the managed kagent revision")
 		}
-		speed := requestedOptions.Speed
-		if speed == "" {
-			speed = e.fixed.Speed
-		}
-		requestedOptions = executionOptions{Model: e.fixed.Model, Effort: e.fixed.Effort, Speed: speed}
+		requestedOptions = *e.fixed
 		profilePresent = true
 	}
 	select {

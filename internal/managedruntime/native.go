@@ -6,14 +6,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
+	"runtime"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedherder"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimecontract"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/manageduserhome"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/substrateclient"
 )
 
 var nativeEnvironmentAllowlist = []string{
@@ -22,10 +25,20 @@ var nativeEnvironmentAllowlist = []string{
 	"http_proxy", "https_proxy", "no_proxy", "all_proxy",
 }
 
+const maximumTokenSeparationAttempts = 8
+
+type nativeLaunchTokens struct {
+	readiness string
+	transport string
+}
+
+type runtimeTokenGenerator func() (string, error)
+
 type nativeLauncher struct {
-	config   Config
-	executor runner.Executor
-	probe    ReadinessProbe
+	config      Config
+	executor    runner.Executor
+	probe       ReadinessProbe
+	actorEgress substrateclient.ActorEgressDialer
 }
 
 type nativeInstance struct {
@@ -36,6 +49,7 @@ type nativeInstance struct {
 	probe       ReadinessProbe
 	expectation ReadinessExpectation
 	route       runtimeRoute
+	egressProxy *nativeActorEgressProxy
 
 	mu      sync.Mutex
 	stopped bool
@@ -43,10 +57,15 @@ type nativeInstance struct {
 }
 
 func (launcher *nativeLauncher) Start(ctx context.Context, activation managedherder.Activation) (runtimeInstance, error) {
+	if managedruntimecontract.IsKagentExternal(launcher.config.RuntimeContract) {
+		if err := validateKagentExternalPlatform(runtime.GOOS); err != nil {
+			return nil, err
+		}
+	}
 	if err := validateSlotFilesystem(launcher.config); err != nil {
 		return nil, err
 	}
-	readinessToken, err := newReadinessToken()
+	tokens, err := newNativeLaunchTokens(launcher.config.RuntimeContract)
 	if err != nil {
 		return nil, err
 	}
@@ -66,26 +85,66 @@ func (launcher *nativeLauncher) Start(ctx context.Context, activation managedher
 	if err := validateTrustedProviderExecutable(launcher.config.Native.ProviderExecutable); err != nil {
 		return nil, err
 	}
+	arguments, err := nativeArguments(launcher.config, activation)
+	if err != nil {
+		return nil, err
+	}
+	var egressProxy *nativeActorEgressProxy
+	if launcher.actorEgress != nil && managedruntimecontract.IsKagentExternal(launcher.config.RuntimeContract) {
+		egressProxy, err = startNativeActorEgressProxy(ctx, launcher.config.SlotID, substrateclient.ActorEgressIdentity{
+			Atespace: activation.Atespace,
+			Name:     activation.ActorName,
+			UID:      activation.ActorUID,
+		}, launcher.actorEgress)
+		if err != nil {
+			return nil, err
+		}
+	}
+	closeProxy := func() {
+		if egressProxy != nil {
+			cleanupContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = egressProxy.Close(cleanupContext)
+			cancel()
+		}
+	}
+	proxyURL := ""
+	if egressProxy != nil {
+		proxyURL = egressProxy.URL()
+	}
+	environment, err := nativeEnvironmentWithActorEgress(launcher.config, activation, tokens, proxyURL)
+	if err != nil {
+		closeProxy()
+		return nil, err
+	}
 	command := runner.Command{
 		Path:        executable,
-		Arguments:   slices.Clone(launcher.config.Native.Arguments),
+		Arguments:   arguments,
 		Directory:   launcher.config.Workspace,
-		Environment: nativeEnvironment(launcher.config, activation, readinessToken),
+		Environment: environment,
 	}
 	process, err := launcher.executor.Start(ctx, command)
 	if err != nil {
+		closeProxy()
 		return nil, fmt.Errorf("start native managed runtime: %w", err)
 	}
 	if process == nil {
+		closeProxy()
 		return nil, fmt.Errorf("start native managed runtime: executor returned no process")
 	}
 	instance := &nativeInstance{
 		process: process, stopTimeout: launcher.config.Native.StopTimeout,
 		completion: make(chan struct{}), probe: launcher.probe,
-		expectation: ReadinessExpectation{Endpoint: launcher.config.Native.ReadinessURL, Token: readinessToken},
+		expectation: ReadinessExpectation{
+			Endpoint:          launcher.config.Native.ReadinessURL,
+			ReadinessToken:    tokens.readiness,
+			TransportToken:    tokens.transport,
+			TransportProtocol: transportProtocol(launcher.config.RuntimeContract),
+		},
+		egressProxy: egressProxy,
 		route: runtimeRoute{
 			slotID: launcher.config.SlotID, generation: launcher.config.Generation,
-			activation: activation.Digest(), endpoint: launcher.config.Native.ReadinessURL, token: readinessToken,
+			activation: activation.Digest(), endpoint: launcher.config.Native.ReadinessURL,
+			transportToken: tokens.transport, protocol: transportProtocol(launcher.config.RuntimeContract),
 		},
 	}
 	go instance.observeExit()
@@ -116,23 +175,147 @@ func (launcher *nativeLauncher) Start(ctx context.Context, activation managedher
 	}
 }
 
-func nativeEnvironment(config Config, activation managedherder.Activation, readinessToken string) []string {
+func validateKagentExternalPlatform(goos string) error {
+	switch goos {
+	case "darwin", "linux":
+		return nil
+	default:
+		return ErrKagentExternalPlatform
+	}
+}
+
+func validateKagentCodexPlatform(goos string) error { return validateKagentExternalPlatform(goos) }
+
+func newNativeLaunchTokens(contract managedruntimecontract.Contract) (nativeLaunchTokens, error) {
+	return newNativeLaunchTokensWithGenerators(contract, newReadinessToken, newTransportToken)
+}
+
+func newNativeLaunchTokensWithGenerators(
+	contract managedruntimecontract.Contract,
+	readinessGenerator runtimeTokenGenerator,
+	transportGenerator runtimeTokenGenerator,
+) (nativeLaunchTokens, error) {
+	normalized, err := managedruntimecontract.Normalize(contract)
+	if err != nil {
+		return nativeLaunchTokens{}, err
+	}
+	if readinessGenerator == nil || transportGenerator == nil {
+		return nativeLaunchTokens{}, fmt.Errorf("managed runtime token generator is unavailable")
+	}
+	readiness, err := readinessGenerator()
+	if err != nil {
+		return nativeLaunchTokens{}, err
+	}
+	if !readinessTokenPattern.MatchString(readiness) {
+		return nativeLaunchTokens{}, fmt.Errorf("generated managed runtime readiness token is invalid")
+	}
+	if normalized == managedruntimecontract.ClientLocalV2 {
+		return nativeLaunchTokens{readiness: readiness, transport: readiness}, nil
+	}
+	for range maximumTokenSeparationAttempts {
+		transport, err := transportGenerator()
+		if err != nil {
+			return nativeLaunchTokens{}, err
+		}
+		if !readinessTokenPattern.MatchString(transport) {
+			return nativeLaunchTokens{}, fmt.Errorf("generated managed runtime transport token is invalid")
+		}
+		if transport != readiness {
+			return nativeLaunchTokens{readiness: readiness, transport: transport}, nil
+		}
+	}
+	return nativeLaunchTokens{}, fmt.Errorf("generate independent managed runtime transport token")
+}
+
+func (tokens nativeLaunchTokens) validate(contract managedruntimecontract.Contract) error {
+	normalized, err := managedruntimecontract.Normalize(contract)
+	if err != nil {
+		return err
+	}
+	if !readinessTokenPattern.MatchString(tokens.readiness) {
+		return fmt.Errorf("native managed runtime readiness token is invalid")
+	}
+	if !readinessTokenPattern.MatchString(tokens.transport) {
+		return fmt.Errorf("native managed runtime transport token is invalid")
+	}
+	switch normalized {
+	case managedruntimecontract.ClientLocalV2:
+		if tokens.readiness != tokens.transport {
+			return fmt.Errorf("legacy native managed runtime requires its single launch token")
+		}
+	case managedruntimecontract.KagentCodexV1, managedruntimecontract.KagentClaudeV1:
+		if tokens.readiness == tokens.transport {
+			return fmt.Errorf("kagent external readiness and transport tokens must be independent")
+		}
+	}
+	return nil
+}
+
+func nativeEnvironment(config Config, activation managedherder.Activation, tokens nativeLaunchTokens) ([]string, error) {
+	return nativeEnvironmentWithActorEgress(config, activation, tokens, "")
+}
+
+func nativeEnvironmentWithActorEgress(config Config, activation managedherder.Activation, tokens nativeLaunchTokens, proxyURL string) ([]string, error) {
+	return nativeEnvironmentForPlatform(config, activation, tokens, proxyURL, runtime.GOOS, manageduserhome.Current)
+}
+
+func nativeEnvironmentForPlatform(
+	config Config,
+	activation managedherder.Activation,
+	tokens nativeLaunchTokens,
+	proxyURL string,
+	goos string,
+	currentUserHome func() (string, error),
+) ([]string, error) {
+	if err := tokens.validate(config.RuntimeContract); err != nil {
+		return nil, err
+	}
 	environment := make([]string, 0, len(nativeEnvironmentAllowlist)+12)
 	for _, name := range nativeEnvironmentAllowlist {
+		if proxyURL != "" && isProxyEnvironmentName(name) {
+			continue
+		}
 		if value, ok := os.LookupEnv(name); ok {
 			environment = append(environment, name+"="+value)
 		}
 	}
+	home := filepath.Join(config.SlotDirectory, "home")
+	if goos == "darwin" && config.Runtime == materialize.ProviderClaude && config.RuntimeContract == managedruntimecontract.KagentClaudeV1 {
+		if currentUserHome == nil {
+			return nil, fmt.Errorf("resolve current OS user home for managed Claude Keychain: resolver is unavailable")
+		}
+		var err error
+		home, err = currentUserHome()
+		if err != nil {
+			return nil, fmt.Errorf("resolve current OS user home for managed Claude Keychain: %w", err)
+		}
+	}
 	environment = append(environment,
-		"HOME="+filepath.Join(config.SlotDirectory, "home"),
+		"HOME="+home,
 		"DISABLE_AUTOUPDATER=1",
 		"KAGENT_CONFIG_JSON="+string(activation.ConfigJSON),
 		"KAGENT_AGENT_CARD_JSON="+string(activation.AgentCardJSON),
 		"YOUROWN_CHAT_MANAGED_SLOT_ID="+config.SlotID,
 		"YOUROWN_CHAT_MANAGED_GENERATION="+strconv.FormatUint(config.Generation, 10),
 		"YOUROWN_CHAT_MANAGED_ACTIVATION="+activation.Digest(),
-		"YOUROWN_CHAT_READINESS_TOKEN="+readinessToken,
+		readinessEnvName+"="+tokens.readiness,
 	)
+	if managedruntimecontract.IsKagentExternal(config.RuntimeContract) {
+		environment = append(environment, transportEnvName+"="+tokens.transport)
+		if proxyURL != "" {
+			environment = append(environment,
+				"HTTP_PROXY="+proxyURL,
+				"HTTPS_PROXY="+proxyURL,
+				"ALL_PROXY="+proxyURL,
+				"http_proxy="+proxyURL,
+				"https_proxy="+proxyURL,
+				"all_proxy="+proxyURL,
+				"NO_PROXY=127.0.0.1,localhost",
+				"no_proxy=127.0.0.1,localhost",
+			)
+		}
+		return environment, nil
+	}
 	if config.Runtime == materialize.ProviderCodex {
 		environment = append(environment,
 			"CODEX_HOME="+config.Native.ProviderHome,
@@ -144,7 +327,16 @@ func nativeEnvironment(config Config, activation managedherder.Activation, readi
 			"CLAUDE_BIN="+config.Native.ProviderExecutable,
 		)
 	}
-	return environment
+	return environment, nil
+}
+
+func isProxyEnvironmentName(name string) bool {
+	switch name {
+	case "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy":
+		return true
+	default:
+		return false
+	}
 }
 
 func (instance *nativeInstance) Stop(ctx context.Context) error {
@@ -153,7 +345,12 @@ func (instance *nativeInstance) Stop(ctx context.Context) error {
 	if instance.stopped {
 		return instance.err
 	}
-	instance.err = stopNativeProcess(ctx, instance.process, instance.stopTimeout)
+	processErr := stopNativeProcess(ctx, instance.process, instance.stopTimeout)
+	var proxyErr error
+	if instance.egressProxy != nil {
+		proxyErr = instance.egressProxy.Close(ctx)
+	}
+	instance.err = errors.Join(processErr, proxyErr)
 	if instance.err == nil {
 		instance.stopped = true
 	}
@@ -161,6 +358,12 @@ func (instance *nativeInstance) Stop(ctx context.Context) error {
 }
 
 func (instance *nativeInstance) Completion() <-chan struct{} { return instance.completion }
+
+func (instance *nativeInstance) CleanupError() error {
+	instance.mu.Lock()
+	defer instance.mu.Unlock()
+	return instance.err
+}
 
 func (instance *nativeInstance) Route() runtimeRoute { return instance.route }
 
@@ -196,7 +399,18 @@ func stopNativeProcess(parent context.Context, process runner.Process, timeout t
 		return nil
 	}
 	if err := process.Terminate(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-		return fmt.Errorf("terminate native managed runtime process group: %w", err)
+		// A failed graceful signal is not itself lifecycle uncertainty. The
+		// stronger kill may still produce a fully proven, safely reusable slot.
+		killErr := process.Kill()
+		waitErr := waitForNativeProcessGroupExit(process)
+		if waitErr == nil {
+			return nil
+		}
+		return errors.Join(
+			fmt.Errorf("terminate native managed runtime process group: %w", err),
+			nativeCleanupError("kill native managed runtime process group after terminate failure", killErr),
+			waitErr,
+		)
 	}
 	ctx, cancel := stopContext(parent, timeout)
 	defer cancel()
@@ -204,30 +418,56 @@ func stopNativeProcess(parent context.Context, process runner.Process, timeout t
 	case <-process.Done():
 		// The direct child may have daemonized descendants in its process group.
 		// A final group kill is required even after the leader has exited.
-		if err := process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-			return fmt.Errorf("kill remaining native managed runtime process group: %w", err)
+		killErr := process.Kill()
+		waitErr := waitForNativeProcessGroupExit(process)
+		if waitErr != nil {
+			return errors.Join(nativeCleanupError("kill remaining native managed runtime process group", killErr), waitErr)
 		}
 		return nil
 	case <-ctx.Done():
-		if err := process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-			return fmt.Errorf("kill native managed runtime process group: %w", err)
-		}
+		killErr := process.Kill()
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cleanupCancel()
 		select {
 		case <-process.Done():
+			waitErr := waitForNativeProcessGroupExit(process)
+			if waitErr != nil {
+				return errors.Join(nativeCleanupError("kill native managed runtime process group", killErr), waitErr)
+			}
 			return nil
 		case <-cleanupCtx.Done():
-			return fmt.Errorf("native managed runtime process group did not exit after kill")
+			return errors.Join(
+				ErrNativeProcessGroupUncertain,
+				nativeCleanupError("kill native managed runtime process group", killErr),
+				fmt.Errorf("native managed runtime direct child did not exit after process-group kill"),
+			)
 		}
 	}
+}
+
+func waitForNativeProcessGroupExit(process runner.Process) error {
+	waiter, ok := process.(runner.ProcessGroupWaiter)
+	if !ok {
+		return errors.Join(ErrNativeProcessGroupUncertain, fmt.Errorf("runner cannot prove native managed runtime process-group exit"))
+	}
+	if err := waiter.WaitForProcessGroupExit(5 * time.Second); err != nil {
+		return errors.Join(ErrNativeProcessGroupUncertain, fmt.Errorf("prove native managed runtime process-group exit: %w", err))
+	}
+	return nil
+}
+
+func nativeCleanupError(operation string, err error) error {
+	if err == nil || errors.Is(err, os.ErrProcessDone) {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", operation, err)
 }
 
 func failedNativeStart(instance *nativeInstance, cause error) (runtimeInstance, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), instance.stopTimeout)
 	defer cancel()
 	if cleanupErr := instance.Stop(ctx); cleanupErr != nil {
-		return instance, fmt.Errorf("%w; cleanup is uncertain: %v", cause, cleanupErr)
+		return instance, errors.Join(cause, fmt.Errorf("native managed runtime cleanup is uncertain: %w", cleanupErr))
 	}
 	return nil, cause
 }
@@ -235,5 +475,6 @@ func failedNativeStart(instance *nativeInstance, cause error) (runtimeInstance, 
 var _ launcher = (*nativeLauncher)(nil)
 var _ runtimeInstance = (*nativeInstance)(nil)
 var _ completionRuntime = (*nativeInstance)(nil)
+var _ cleanupStatusRuntime = (*nativeInstance)(nil)
 var _ healthRuntime = (*nativeInstance)(nil)
 var _ routedRuntime = (*nativeInstance)(nil)

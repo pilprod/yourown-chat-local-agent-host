@@ -45,7 +45,7 @@ func TestManagedRuntimeServesReadinessAndFixedA2AGRPC(t *testing.T) {
 	workspace := t.TempDir()
 	state := filepath.Join(t.TempDir(), "sessions.json")
 	configured, err := DecodeManagedRuntimeConfig(
-		[]byte(`{"version":"v2","runtime":"codex","root":{"templateName":"agent-one","instruction":"Stay in scope.","model":{"provider":"OpenAI","name":"gpt-5","reasoningEffort":"high"}}}`),
+		[]byte(`{"version":"v2","runtime":"codex","root":{"templateName":"agent-one","instruction":"Stay in scope.","model":{"provider":"OpenAI","name":"gpt-5","reasoningEffort":"max","serviceTier":"fast"}}}`),
 		managedAgentCardJSON(t), workspace, state,
 	)
 	if err != nil {
@@ -54,7 +54,7 @@ func TestManagedRuntimeServesReadinessAndFixedA2AGRPC(t *testing.T) {
 	configured.ReadinessToken = strings.Repeat("a", 64)
 	configured.Activation = "sha256:" + strings.Repeat("b", 64)
 	adapter := &managedRecordingAdapter{}
-	catalog := executionCatalog{Profiles: []modelProfile{{Model: "gpt-5", Efforts: []string{"high"}, Speeds: []string{"standard", "fast"}}}}
+	catalog := executionCatalog{Profiles: []modelProfile{{Model: "gpt-5", Efforts: []string{"max"}, Speeds: []string{"standard", "fast"}}}}
 	runtime, err := newManagedRuntimeServer(configured, adapter, catalog)
 	if err != nil {
 		t.Fatal(err)
@@ -122,33 +122,32 @@ func TestManagedRuntimeServesReadinessAndFixedA2AGRPC(t *testing.T) {
 	if len(prompts) != 1 || prompts[0] != "inspect this" {
 		t.Fatalf("managed user prompts = %#v", prompts)
 	}
-	if len(options) != 1 || options[0] != (executionOptions{Model: "gpt-5", Effort: "high", Speed: "standard"}) {
+	if len(options) != 1 || options[0] != (executionOptions{Model: "gpt-5", Effort: "max", Speed: "fast"}) {
 		t.Fatalf("managed execution options = %#v", options)
 	}
 
-	fastMessage := a2atype.NewMessage(a2atype.MessageRoleUser, a2atype.NewTextPart("continue fast"))
-	fastMessage.ContextID = message.ContextID
+	continued := a2atype.NewMessage(a2atype.MessageRoleUser, a2atype.NewTextPart("continue with fixed profile"))
+	continued.ContextID = message.ContextID
 	if _, err := client.SendMessage(t.Context(), &a2atype.SendMessageRequest{
-		Message:  fastMessage,
-		Metadata: map[string]any{executionProfileExtensionURI: map[string]any{"speed": "fast"}},
+		Message: continued,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	prompts, options = adapter.recorded()
-	if len(prompts) != 2 || prompts[1] != "continue fast" || options[1] != (executionOptions{Model: "gpt-5", Effort: "high", Speed: "fast"}) {
+	if len(prompts) != 2 || prompts[1] != "continue with fixed profile" || options[1] != (executionOptions{Model: "gpt-5", Effort: "max", Speed: "fast"}) {
 		t.Fatalf("managed per-turn execution = prompts %#v, options %#v", prompts, options)
 	}
 
-	override := a2atype.NewMessage(a2atype.MessageRoleUser, a2atype.NewTextPart("override model"))
+	override := a2atype.NewMessage(a2atype.MessageRoleUser, a2atype.NewTextPart("override managed profile"))
 	override.ContextID = message.ContextID
 	if _, err := client.SendMessage(t.Context(), &a2atype.SendMessageRequest{
 		Message:  override,
-		Metadata: map[string]any{executionProfileExtensionURI: map[string]any{"model": "gpt-5", "speed": "standard"}},
+		Metadata: map[string]any{executionProfileExtensionURI: map[string]any{"speed": "standard"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if prompts, _ = adapter.recorded(); len(prompts) != 2 {
-		t.Fatalf("managed model override reached provider: %#v", prompts)
+		t.Fatalf("managed speed override reached provider: %#v", prompts)
 	}
 }
 
@@ -305,6 +304,8 @@ func TestDecodeManagedRuntimeConfigFailsClosed(t *testing.T) {
 		{name: "duplicate", raw: `{"version":"v2","version":"v2","runtime":"codex","root":{"templateName":"agent-one","model":{"provider":"OpenAI","name":"gpt-5"}}}`},
 		{name: "skill before materializer", raw: `{"version":"v2","runtime":"codex","root":{"templateName":"agent-one","model":{"provider":"OpenAI","name":"gpt-5"},"skills":[{"name":"review"}]}}`},
 		{name: "provider mismatch", raw: `{"version":"v2","runtime":"codex","root":{"templateName":"agent-one","model":{"provider":"Anthropic","name":"gpt-5"}}}`},
+		{name: "unknown Codex service tier", raw: `{"version":"v2","runtime":"codex","root":{"templateName":"agent-one","model":{"provider":"OpenAI","name":"gpt-5","serviceTier":"priority"}}}`},
+		{name: "Claude service tier", raw: `{"version":"v2","runtime":"claude","root":{"templateName":"agent-one","model":{"provider":"Anthropic","name":"claude-sonnet","serviceTier":"fast"}}}`},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -315,6 +316,17 @@ func TestDecodeManagedRuntimeConfigFailsClosed(t *testing.T) {
 	}
 	if _, err := DecodeManagedRuntimeConfig([]byte(valid), card, workspace, "relative.json"); err == nil {
 		t.Fatal("DecodeManagedRuntimeConfig() accepted a relative state path")
+	}
+}
+
+func TestDecodeManagedRuntimeConfigMapsCodexFastAndFrontierEffort(t *testing.T) {
+	raw := []byte(`{"version":"v2","runtime":"codex","root":{"templateName":"agent-one","model":{"provider":"OpenAI","name":"gpt-5.6-codex","reasoningEffort":"ultra","serviceTier":"fast"}}}`)
+	configured, err := DecodeManagedRuntimeConfig(raw, managedAgentCardJSON(t), t.TempDir(), filepath.Join(t.TempDir(), "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if configured.Model != "gpt-5.6-codex" || configured.Effort != "ultra" || configured.Speed != "fast" {
+		t.Fatalf("managed Codex execution profile = model %q effort %q speed %q", configured.Model, configured.Effort, configured.Speed)
 	}
 }
 

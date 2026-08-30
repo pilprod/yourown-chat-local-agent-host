@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/agent-substrate/substrate/pkg/proto/ateletpb"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimecontract"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -97,6 +98,44 @@ func TestServiceRejectsRuntimeMismatchAndClusterCommand(t *testing.T) {
 	}
 	if len(controller.starts) != 0 {
 		t.Fatalf("Start calls = %d, want 0", len(controller.starts))
+	}
+}
+
+func TestServiceAcceptsCompilerPortableConfigForOwnerSelectedKagentCodexContract(t *testing.T) {
+	request := validRunRequest(materialize.ProviderCodex)
+	request.Spec.Containers[0].Env[0].Value = string(validKagentCodexConfig())
+
+	kagentController := &recordingController{}
+	kagent, err := NewServiceWithContract(materialize.ProviderCodex, managedruntimecontract.KagentCodexV1, kagentController)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kagent.Run(context.Background(), request); err != nil {
+		t.Fatalf("kagent Run() error = %v", err)
+	}
+	if len(kagentController.starts) != 1 || string(kagentController.starts[0].ConfigJSON) != string(validKagentCodexConfig()) {
+		t.Fatalf("kagent activation = %#v", kagentController.starts)
+	}
+
+	request.Spec.Containers[0].Env[0].Value = strings.Replace(
+		string(validKagentCodexConfig()), `}}}`, `},"mcpGrants":[{"id":"mcp-`+strings.Repeat("a", 64)+`","tools":["lookup"]}]}}`, 1,
+	)
+	if _, err := kagent.Run(context.Background(), request); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("kagent Run(unmaterialized MCP grant) code = %s", status.Code(err))
+	}
+
+	widened := validRunRequest(materialize.ProviderCodex)
+	widened.Spec.Containers[0].Env[0].Value = strings.Replace(string(validKagentCodexConfig()), `"root":`, `"networkAccess":"enabled","root":`, 1)
+	widenedService, err := NewServiceWithContract(materialize.ProviderCodex, managedruntimecontract.KagentCodexV1, &recordingController{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := widenedService.Run(context.Background(), widened); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("kagent Run(widened network) code = %s", status.Code(err))
+	}
+
+	if _, err := NewServiceWithContract(materialize.ProviderClaude, managedruntimecontract.KagentCodexV1, &recordingController{}); err == nil {
+		t.Fatal("NewServiceWithContract() accepted Claude for kagent Codex")
 	}
 }
 
@@ -383,4 +422,8 @@ func validConfig(runtime materialize.Provider) []byte {
 		provider = "Anthropic"
 	}
 	return []byte(fmt.Sprintf(`{"version":"v2","runtime":"%s","root":{"templateName":"agent-template","model":{"provider":"%s","name":"model"}}}`, runtime, provider))
+}
+
+func validKagentCodexConfig() []byte {
+	return []byte(`{"version":"v2","runtime":"codex","root":{"templateName":"agent-template","instruction":"Stay scoped.","model":{"provider":"OpenAI","name":"gpt-5.6-sol","reasoningEffort":"ultra","serviceTier":"fast"}}}`)
 }

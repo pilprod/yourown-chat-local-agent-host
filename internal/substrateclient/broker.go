@@ -17,6 +17,11 @@ import (
 
 const authorizationMetadataKey = "authorization"
 
+// ErrBrokerTransient marks a sanitized Broker authentication RPC failure that
+// may be retried with the durable registration credential. It never retains a
+// peer status message, endpoint, registration identity, or credential.
+var ErrBrokerTransient = errors.New("managed Substrate Broker is temporarily unavailable")
+
 // authRPC is the narrow unary surface used for enrollment and session minting.
 // Keeping Connect out of this interface prevents an authentication adapter from
 // accidentally retaining a live-session credential.
@@ -166,7 +171,14 @@ func sanitizedRPCError(operation string, err error) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("%s failed: %w", operation, context.DeadlineExceeded)
 	}
-	return fmt.Errorf("%s failed with gRPC status %s", operation, status.Code(err))
+	code := status.Code(err)
+	sanitized := fmt.Errorf("%s failed with gRPC status %s", operation, code)
+	switch code {
+	case codes.Unknown, codes.DeadlineExceeded, codes.ResourceExhausted, codes.Internal, codes.Unavailable:
+		return fmt.Errorf("%w: %v", ErrBrokerTransient, sanitized)
+	default:
+		return sanitized
+	}
 }
 
 var _ managed.AuthBroker = (*AuthBroker)(nil)

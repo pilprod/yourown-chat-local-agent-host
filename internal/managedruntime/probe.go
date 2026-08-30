@@ -30,8 +30,9 @@ func NewLoopbackHTTPProbe() *LoopbackHTTPProbe {
 }
 
 // Wait polls until /readyz returns a 2xx response carrying the exact per-launch
-// readiness nonce or the caller's bounded context expires. Response bodies are
-// discarded through a small cap.
+// readiness nonce or the caller's bounded context expires. The independent
+// transport nonce authenticates each connection before HTTP bytes. Response
+// bodies are discarded through a small cap.
 func (probe *LoopbackHTTPProbe) Wait(ctx context.Context, expectation ReadinessExpectation) error {
 	if probe == nil || probe.dialContext == nil {
 		return fmt.Errorf("managed runtime readiness probe is unavailable")
@@ -39,8 +40,11 @@ func (probe *LoopbackHTTPProbe) Wait(ctx context.Context, expectation ReadinessE
 	if err := validateReadinessURL(expectation.Endpoint); err != nil {
 		return err
 	}
-	if !readinessTokenPattern.MatchString(expectation.Token) {
+	if !readinessTokenPattern.MatchString(expectation.ReadinessToken) {
 		return fmt.Errorf("managed runtime readiness token is invalid")
+	}
+	if !readinessTokenPattern.MatchString(expectation.TransportToken) {
+		return fmt.Errorf("managed runtime transport token is invalid")
 	}
 	// A Transport is scoped to one activation token. It must never reuse an
 	// authenticated idle connection for a later activation.
@@ -54,7 +58,7 @@ func (probe *LoopbackHTTPProbe) Wait(ctx context.Context, expectation ReadinessE
 			if connection == nil {
 				return nil, managedtransport.ErrPreambleWrite
 			}
-			if err := managedtransport.WritePreamble(dialCtx, connection, expectation.Token); err != nil {
+			if err := managedtransport.AuthenticateClient(dialCtx, connection, expectation.TransportToken, expectation.TransportProtocol); err != nil {
 				_ = connection.Close()
 				return nil, err
 			}
@@ -83,7 +87,7 @@ func (probe *LoopbackHTTPProbe) Wait(ctx context.Context, expectation ReadinessE
 		if requestErr == nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maximumProbeBody))
 			_ = response.Body.Close()
-			if response.StatusCode >= 200 && response.StatusCode < 300 && response.Header.Get(readinessTokenHeader) == expectation.Token {
+			if response.StatusCode >= 200 && response.StatusCode < 300 && response.Header.Get(readinessTokenHeader) == expectation.ReadinessToken {
 				return nil
 			}
 		}

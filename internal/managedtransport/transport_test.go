@@ -238,12 +238,24 @@ func TestTokenValidationFailsClosedWithoutReflection(t *testing.T) {
 		if err := WritePreamble(context.Background(), &partialWriteConn{maximum: 3}, token); !errors.Is(err, ErrInvalidToken) {
 			t.Fatalf("WritePreamble() error = %v, want ErrInvalidToken", err)
 		}
+		if _, err := WrapListenerV2(&singleUseListener{}, token); !errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("WrapListenerV2() error = %v, want ErrInvalidToken", err)
+		}
+		if err := AuthenticateV2(context.Background(), &partialWriteConn{maximum: 3}, token); !errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("AuthenticateV2() error = %v, want ErrInvalidToken", err)
+		}
 	}
 	if err := ValidateToken(testToken); err != nil {
 		t.Fatalf("ValidateToken(valid) error = %v", err)
 	}
 	if _, err := WrapListener(nil, testToken); !errors.Is(err, ErrAuthentication) {
 		t.Fatalf("WrapListener(nil) error = %v, want ErrAuthentication", err)
+	}
+	if _, err := WrapListenerV2(nil, testToken); !errors.Is(err, ErrMutualAuthentication) {
+		t.Fatalf("WrapListenerV2(nil) error = %v, want ErrMutualAuthentication", err)
+	}
+	if err := AuthenticateClient(context.Background(), &partialWriteConn{maximum: 3}, testToken, Protocol(255)); !errors.Is(err, ErrMutualAuthentication) {
+		t.Fatalf("AuthenticateClient(invalid protocol) error = %v, want ErrMutualAuthentication", err)
 	}
 }
 

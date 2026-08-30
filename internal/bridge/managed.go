@@ -76,6 +76,7 @@ type managedPortableModel struct {
 	Provider        string `json:"provider"`
 	Name            string `json:"name"`
 	ReasoningEffort string `json:"reasoningEffort,omitempty"`
+	ServiceTier     string `json:"serviceTier,omitempty"`
 }
 
 // DecodeManagedRuntimeConfig validates the exact child process inputs before
@@ -117,14 +118,17 @@ func DecodeManagedRuntimeConfig(configJSON, agentCardJSON []byte, workspace, sta
 	if portable.Root.Model.Provider != wantProvider || unsafeManagedIdentifier(portable.Root.Model.Name, 256) {
 		return ManagedRuntimeConfig{}, fmt.Errorf("managed coding model is invalid")
 	}
-	if portable.Runtime == "claude" && portable.Root.Model.ReasoningEffort != "" {
-		return ManagedRuntimeConfig{}, fmt.Errorf("managed Claude reasoning effort is unsupported")
+	if portable.Runtime == "claude" && (portable.Root.Model.ReasoningEffort != "" || portable.Root.Model.ServiceTier != "") {
+		return ManagedRuntimeConfig{}, fmt.Errorf("managed Claude reasoning effort and service tier are unsupported")
 	}
 	if portable.Runtime == "codex" && portable.Root.Model.ReasoningEffort != "" {
-		allowed := map[string]struct{}{"none": {}, "minimal": {}, "low": {}, "medium": {}, "high": {}, "xhigh": {}}
+		allowed := map[string]struct{}{"none": {}, "minimal": {}, "low": {}, "medium": {}, "high": {}, "xhigh": {}, "max": {}, "ultra": {}}
 		if _, ok := allowed[portable.Root.Model.ReasoningEffort]; !ok {
 			return ManagedRuntimeConfig{}, fmt.Errorf("managed Codex reasoning effort is invalid")
 		}
+	}
+	if portable.Runtime == "codex" && portable.Root.Model.ServiceTier != "" && portable.Root.Model.ServiceTier != "fast" {
+		return ManagedRuntimeConfig{}, fmt.Errorf("managed Codex service tier is invalid")
 	}
 	if err := validateManagedAgentCard(agentCardJSON); err != nil {
 		return ManagedRuntimeConfig{}, err
@@ -136,9 +140,13 @@ func DecodeManagedRuntimeConfig(configJSON, agentCardJSON []byte, workspace, sta
 	if stateFile == "" || !filepath.IsAbs(stateFile) || filepath.Clean(stateFile) != stateFile {
 		return ManagedRuntimeConfig{}, fmt.Errorf("managed runtime state file must be an absolute normalized path")
 	}
+	speed := managedDefaultSpeed
+	if portable.Root.Model.ServiceTier == "fast" {
+		speed = "fast"
+	}
 	return ManagedRuntimeConfig{
 		Runtime: portable.Runtime, Template: portable.Root.TemplateName, Instruction: portable.Root.Instruction,
-		Model: portable.Root.Model.Name, Effort: portable.Root.Model.ReasoningEffort, Speed: managedDefaultSpeed,
+		Model: portable.Root.Model.Name, Effort: portable.Root.Model.ReasoningEffort, Speed: speed,
 		Workspace: resolvedWorkspace, StateFile: stateFile,
 	}, nil
 }

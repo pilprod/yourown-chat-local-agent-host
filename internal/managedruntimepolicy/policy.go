@@ -20,12 +20,14 @@ import (
 	"unicode/utf8"
 
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managed"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimecontract"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
 )
 
 const (
 	VersionV1                 = "v1"
+	HostFilesystemAccessRead  = "host-read"
 	maxPolicyBytes            = 1 << 20
 	maxJSONDepth              = 32
 	maxCapacities             = 128
@@ -58,12 +60,13 @@ type Policy struct {
 	Capacities []Capacity
 }
 
-// Capacity contains common launcher policy and exactly one launcher variant.
-// ProviderHome is a base path; Bind derives a private home per slot so scaled
-// replicas never share provider authentication state.
+// Capacity contains common launcher policy, one owner-selected runtime ABI,
+// and exactly one launcher variant. ProviderHome is a base path; Bind derives
+// a private home per slot so scaled replicas never share authentication state.
 type Capacity struct {
 	ID                 string
 	Launcher           runner.Mode
+	RuntimeContract    managedruntimecontract.Contract
 	Image              string
 	ProviderHome       string
 	StopTimeoutSeconds uint32
@@ -77,6 +80,10 @@ type Native struct {
 	ProviderExecutable string
 	FixedArgs          []string
 	ReadinessPortBase  uint16
+	// HostFilesystemAccess is an explicit local-owner opt-in to the native
+	// adapter's host-readable baseline. Kagent external native activation fails
+	// closed when it is empty, whether or not the Revision selects skills.
+	HostFilesystemAccess string
 }
 
 // Docker is the complete local Docker authority for a container capacity.
@@ -100,6 +107,7 @@ type BoundSlot struct {
 	CapacityID         string
 	Ordinal            int
 	Runtime            materialize.Provider
+	RuntimeContract    managedruntimecontract.Contract
 	Launcher           runner.Mode
 	SlotProfileID      string
 	SlotDirectory      string
@@ -114,11 +122,12 @@ type BoundSlot struct {
 // BoundNative contains the exact local executable selection and derived
 // loopback endpoint for one native slot.
 type BoundNative struct {
-	RuntimeExecutable  string
-	ProviderExecutable string
-	FixedArgs          []string
-	ListenAddress      string
-	ReadinessURL       string
+	RuntimeExecutable    string
+	ProviderExecutable   string
+	FixedArgs            []string
+	ListenAddress        string
+	ReadinessURL         string
+	HostFilesystemAccess string
 }
 
 // BoundDocker retains a single-element exact image allowlist in addition to
@@ -210,7 +219,10 @@ func decodeCapacity(raw json.RawMessage) (Capacity, error) {
 	default:
 		return Capacity{}, fmt.Errorf("launcher must be %q or %q", runner.ModeNative, runner.ModeDocker)
 	}
-	if err := requireExactKeys(object, "id", "launcher", "image", "providerHome", "stopTimeoutSeconds", wantVariant); err != nil {
+	if err := requireExactKeysWithOptional(object,
+		[]string{"id", "launcher", "image", "providerHome", "stopTimeoutSeconds", wantVariant},
+		[]string{"runtimeContract"},
+	); err != nil {
 		return Capacity{}, err
 	}
 
@@ -227,6 +239,16 @@ func decodeCapacity(raw json.RawMessage) (Capacity, error) {
 	if err := decodeRequired(object, "stopTimeoutSeconds", &capacity.StopTimeoutSeconds); err != nil {
 		return Capacity{}, err
 	}
+	if rawContract, exists := object["runtimeContract"]; exists {
+		if err := json.Unmarshal(rawContract, &capacity.RuntimeContract); err != nil {
+			return Capacity{}, fmt.Errorf("field %q has an invalid value", "runtimeContract")
+		}
+	}
+	normalizedContract, err := managedruntimecontract.Normalize(capacity.RuntimeContract)
+	if err != nil {
+		return Capacity{}, err
+	}
+	capacity.RuntimeContract = normalizedContract
 
 	switch launcher {
 	case runner.ModeNative:
@@ -250,7 +272,10 @@ func decodeNative(raw json.RawMessage) (Native, error) {
 	if err := json.Unmarshal(raw, &object); err != nil {
 		return Native{}, fmt.Errorf("native must be an object")
 	}
-	if err := requireExactKeys(object, "runtimeExecutable", "providerExecutable", "fixedArgs", "readinessPortBase"); err != nil {
+	if err := requireExactKeysWithOptional(object,
+		[]string{"runtimeExecutable", "providerExecutable", "fixedArgs", "readinessPortBase"},
+		[]string{"hostFilesystemAccess"},
+	); err != nil {
 		return Native{}, fmt.Errorf("native %w", err)
 	}
 	var native Native
@@ -265,6 +290,11 @@ func decodeNative(raw json.RawMessage) (Native, error) {
 	} {
 		if err := decodeRequired(object, field.key, field.value); err != nil {
 			return Native{}, err
+		}
+	}
+	if rawAccess, exists := object["hostFilesystemAccess"]; exists {
+		if err := json.Unmarshal(rawAccess, &native.HostFilesystemAccess); err != nil {
+			return Native{}, fmt.Errorf("field %q has an invalid value", "hostFilesystemAccess")
 		}
 	}
 	if native.FixedArgs == nil {
@@ -357,9 +387,19 @@ func Bind(policy Policy, plan managed.Plan) (BoundPlan, error) {
 			return BoundPlan{}, fmt.Errorf("managed plan capacity %q uses multiple roots", slot.CapacityID)
 		}
 
+		contract, err := managedruntimecontract.Normalize(capacity.RuntimeContract)
+		if err != nil {
+			return BoundPlan{}, err
+		}
+		if contract == managedruntimecontract.KagentCodexV1 && slot.Runtime != materialize.ProviderCodex {
+			return BoundPlan{}, fmt.Errorf("managed plan capacity %q selects the kagent Codex contract for a non-Codex runtime", capacity.ID)
+		}
+		if contract == managedruntimecontract.KagentClaudeV1 && slot.Runtime != materialize.ProviderClaude {
+			return BoundPlan{}, fmt.Errorf("managed plan capacity %q selects the kagent Claude contract for a non-Claude runtime", capacity.ID)
+		}
 		boundSlot := BoundSlot{
 			ID: slot.ID, CapacityID: slot.CapacityID, Ordinal: slot.Ordinal,
-			Runtime: slot.Runtime, Launcher: capacity.Launcher, SlotProfileID: slot.SlotProfileID,
+			Runtime: slot.Runtime, RuntimeContract: contract, Launcher: capacity.Launcher, SlotProfileID: slot.SlotProfileID,
 			SlotDirectory: slot.SlotDirectory, WorkspaceDirectory: slot.WorkspaceDirectory,
 			ProviderHome: filepath.Join(capacity.ProviderHome, slot.ID),
 			Image:        capacity.Image, StopTimeout: time.Duration(capacity.StopTimeoutSeconds) * time.Second,
@@ -377,11 +417,12 @@ func Bind(policy Policy, plan managed.Plan) (BoundPlan, error) {
 			usedPorts[port] = capacity.ID
 			listen := net.JoinHostPort("127.0.0.1", fmt.Sprintf("%d", port))
 			boundSlot.Native = &BoundNative{
-				RuntimeExecutable:  capacity.Native.RuntimeExecutable,
-				ProviderExecutable: capacity.Native.ProviderExecutable,
-				FixedArgs:          slices.Clone(capacity.Native.FixedArgs),
-				ListenAddress:      listen,
-				ReadinessURL:       (&url.URL{Scheme: "http", Host: listen, Path: readinessPath}).String(),
+				RuntimeExecutable:    capacity.Native.RuntimeExecutable,
+				ProviderExecutable:   capacity.Native.ProviderExecutable,
+				FixedArgs:            slices.Clone(capacity.Native.FixedArgs),
+				ListenAddress:        listen,
+				ReadinessURL:         (&url.URL{Scheme: "http", Host: listen, Path: readinessPath}).String(),
+				HostFilesystemAccess: capacity.Native.HostFilesystemAccess,
 			}
 		case runner.ModeDocker:
 			boundSlot.Docker = &BoundDocker{
@@ -436,12 +477,20 @@ func validatePolicy(policy Policy) error {
 			return fmt.Errorf("managed runtime policy capacity %q stopTimeoutSeconds must be between 1 and %d", capacity.ID, maximumStopTimeoutSeconds)
 		}
 
+		contract, err := managedruntimecontract.Normalize(capacity.RuntimeContract)
+		if err != nil {
+			return fmt.Errorf("managed runtime policy capacity %q: %w", capacity.ID, err)
+		}
+		if managedruntimecontract.IsKagentExternal(contract) && capacity.Launcher != runner.ModeNative {
+			return fmt.Errorf("managed runtime policy capacity %q kagent external contract requires the native launcher", capacity.ID)
+		}
+
 		switch capacity.Launcher {
 		case runner.ModeNative:
 			if capacity.Native == nil || capacity.Docker != nil {
 				return fmt.Errorf("managed runtime policy capacity %q must contain only native launcher policy", capacity.ID)
 			}
-			if err := validateNative(capacity.ID, *capacity.Native); err != nil {
+			if err := validateNative(capacity.ID, contract, *capacity.Native); err != nil {
 				return err
 			}
 		case runner.ModeDocker:
@@ -465,7 +514,7 @@ func validatePolicy(policy Policy) error {
 	return nil
 }
 
-func validateNative(capacityID string, native Native) error {
+func validateNative(capacityID string, contract managedruntimecontract.Contract, native Native) error {
 	if err := validateAbsolutePath(native.RuntimeExecutable, "native.runtimeExecutable", capacityID); err != nil {
 		return err
 	}
@@ -482,6 +531,18 @@ func validateNative(capacityID string, native Native) error {
 		if !utf8.ValidString(argument) || strings.ContainsRune(argument, '\x00') || len(argument) > maxFixedArgumentBytes {
 			return fmt.Errorf("managed runtime policy capacity %q native.fixedArgs contains an invalid argument", capacityID)
 		}
+	}
+	if managedruntimecontract.IsKagentExternal(contract) && len(native.FixedArgs) != 0 {
+		return fmt.Errorf("managed runtime policy capacity %q kagent external native.fixedArgs must be empty", capacityID)
+	}
+	if native.HostFilesystemAccess != "" && native.HostFilesystemAccess != HostFilesystemAccessRead {
+		return fmt.Errorf("managed runtime policy capacity %q native.hostFilesystemAccess must be empty or %q", capacityID, HostFilesystemAccessRead)
+	}
+	if managedruntimecontract.IsKagentExternal(contract) && native.HostFilesystemAccess != HostFilesystemAccessRead {
+		return fmt.Errorf("managed runtime policy capacity %q kagent external native.hostFilesystemAccess must be %q", capacityID, HostFilesystemAccessRead)
+	}
+	if !managedruntimecontract.IsKagentExternal(contract) && native.HostFilesystemAccess != "" {
+		return fmt.Errorf("managed runtime policy capacity %q native.hostFilesystemAccess is supported only by kagent external runtimes", capacityID)
 	}
 	if native.ReadinessPortBase < minimumReadinessPort {
 		return fmt.Errorf("managed runtime policy capacity %q native.readinessPortBase must be between %d and 65535", capacityID, minimumReadinessPort)
@@ -674,6 +735,25 @@ func requireExactKeys(object map[string]json.RawMessage, keys ...string) error {
 	for _, key := range keys {
 		if _, exists := object[key]; !exists {
 			return fmt.Errorf("field %q is required", key)
+		}
+	}
+	return nil
+}
+
+func requireExactKeysWithOptional(object map[string]json.RawMessage, required, optional []string) error {
+	allowed := make(map[string]struct{}, len(required)+len(optional))
+	for _, key := range required {
+		allowed[key] = struct{}{}
+		if _, exists := object[key]; !exists {
+			return fmt.Errorf("field %q is required", key)
+		}
+	}
+	for _, key := range optional {
+		allowed[key] = struct{}{}
+	}
+	for key := range object {
+		if _, exists := allowed[key]; !exists {
+			return fmt.Errorf("must contain exactly the documented fields")
 		}
 	}
 	return nil

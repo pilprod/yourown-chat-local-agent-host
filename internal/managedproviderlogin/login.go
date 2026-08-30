@@ -15,7 +15,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimecontract"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimepolicy"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedslotlock"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/manageduserhome"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
 )
@@ -58,12 +61,14 @@ var codexCAEnvironmentAllowlist = []string{
 
 const codexFileCredentialStoreOverride = `cli_auth_credentials_store="file"`
 
+const processGroupExitTimeout = 5 * time.Second
+
 // Login validates the prepared owner paths and exact native executable before
 // starting the provider's interactive login command without a shell. Provider
 // output stays attached to the supplied streams and is never returned in an
-// error. Provider homes are inspected only as directories; their contents are
-// never enumerated or opened.
-func Login(ctx context.Context, request Request, deps Dependencies) error {
+// error. Provider credentials are never enumerated or opened; only the fixed
+// empty managed ownership marker may be created or validated.
+func Login(ctx context.Context, request Request, deps Dependencies) (returnErr error) {
 	if ctx == nil {
 		return fmt.Errorf("managed provider login context is required")
 	}
@@ -85,10 +90,36 @@ func Login(ctx context.Context, request Request, deps Dependencies) error {
 	if err != nil {
 		return err
 	}
+	normalizedContract, err := managedruntimecontract.Normalize(slot.RuntimeContract)
+	if err != nil {
+		return err
+	}
+	slot.RuntimeContract = normalizedContract
+	if _, _, err := providerHomeMarker(slot.Runtime, slot.RuntimeContract); err != nil {
+		return err
+	}
+	slotLock, err := managedslotlock.Acquire(slot.ID, slot.SlotDirectory)
+	if err != nil {
+		return fmt.Errorf("managed provider login could not acquire slot lifecycle ownership: %w", err)
+	}
+	defer func() {
+		if err := slotLock.Release(); err != nil && returnErr == nil {
+			returnErr = fmt.Errorf("%w: release slot lifecycle ownership", ErrLoginFailed)
+		}
+	}()
 	prepared, err := validatePreparedSlot(slot)
 	if err != nil {
 		return err
 	}
+	providerHome, err := pinProviderHomeForLogin(prepared.providerHome)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := providerHome.Close(); err != nil && returnErr == nil {
+			returnErr = fmt.Errorf("%w: close pinned provider home", ErrLoginFailed)
+		}
+	}()
 	executable, err := deps.Executor.LookPath(slot.Native.ProviderExecutable)
 	if err != nil {
 		return fmt.Errorf("resolve exact managed provider executable: %w", ErrLoginFailed)
@@ -105,7 +136,7 @@ func Login(ctx context.Context, request Request, deps Dependencies) error {
 		}
 	}
 
-	environment, err := loginEnvironment(slot.Runtime, prepared, deps.LookupEnv)
+	environment, err := loginEnvironment(slot.Runtime, slot.RuntimeContract, prepared, deps.LookupEnv)
 	if err != nil {
 		return err
 	}
@@ -124,15 +155,74 @@ func Login(ctx context.Context, request Request, deps Dependencies) error {
 
 	select {
 	case <-process.Done():
-		if process.Err() != nil {
+		processErr := process.Err()
+		if cleanupErr := quiesceCompletedProcess(process); cleanupErr != nil {
+			if quarantineErr := slotLock.Quarantine(); quarantineErr != nil {
+				return fmt.Errorf("%w: process-group cleanup and durable slot quarantine failed", ErrLoginFailed)
+			}
+			return fmt.Errorf("%w: managed provider login process-group cleanup failed", ErrLoginFailed)
+		}
+		sealErr := providerHome.Reseal(slot.Runtime, slot.RuntimeContract)
+		if processErr != nil || sealErr != nil {
+			if sealErr != nil {
+				return fmt.Errorf("%w: secure provider home after login: %v", ErrLoginFailed, sealErr)
+			}
 			return ErrLoginFailed
 		}
 		return nil
 	case <-ctx.Done():
 		if cleanupErr := cancelProcess(process, slot.StopTimeout); cleanupErr != nil {
+			if quarantineErr := slotLock.Quarantine(); quarantineErr != nil {
+				return fmt.Errorf("%w; process-group cleanup and durable slot quarantine failed", ctx.Err())
+			}
 			return fmt.Errorf("%w; managed provider login process-group cleanup failed", ctx.Err())
 		}
+		if sealErr := providerHome.Reseal(slot.Runtime, slot.RuntimeContract); sealErr != nil {
+			return fmt.Errorf("%w; managed provider home could not be secured after cancellation", ctx.Err())
+		}
 		return ctx.Err()
+	}
+}
+
+func quiesceCompletedProcess(process runner.Process) error {
+	if process == nil {
+		return errors.New("provider login process is missing")
+	}
+	// Done proves only that the process-group leader was reaped. Kill still
+	// targets the complete group, preventing surviving descendants from racing
+	// the credential-home reseal.
+	if err := process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return errors.New("provider login process group could not be killed")
+	}
+	return waitForProcessGroupExit(process)
+}
+
+func waitForProcessGroupExit(process runner.Process) error {
+	waiter, ok := process.(runner.ProcessGroupWaiter)
+	if !ok {
+		return errors.New("provider login executor cannot prove process-group exit")
+	}
+	if err := waiter.WaitForProcessGroupExit(processGroupExitTimeout); err != nil {
+		return errors.New("provider login process group did not quiesce")
+	}
+	return nil
+}
+
+func providerHomeMarker(provider materialize.Provider, contract managedruntimecontract.Contract) (string, bool, error) {
+	normalized, err := managedruntimecontract.Normalize(contract)
+	if err != nil {
+		return "", false, err
+	}
+	if !managedruntimecontract.IsKagentExternal(normalized) {
+		return "", false, nil
+	}
+	switch {
+	case provider == materialize.ProviderCodex && normalized == managedruntimecontract.KagentCodexV1:
+		return ".yourown-chat-managed-codex-home", true, nil
+	case provider == materialize.ProviderClaude && normalized == managedruntimecontract.KagentClaudeV1:
+		return ".yourown-chat-managed-claude-home", true, nil
+	default:
+		return "", false, fmt.Errorf("managed provider and runtime contract do not match")
 	}
 }
 
@@ -237,7 +327,18 @@ func validatePreparedSlot(slot managedruntimepolicy.BoundSlot) (preparedSlot, er
 	return preparedSlot{slotHome: slotHome, providerHome: providerHome}, nil
 }
 
-func loginEnvironment(provider materialize.Provider, prepared preparedSlot, lookup func(string) (string, bool)) ([]string, error) {
+func loginEnvironment(provider materialize.Provider, contract managedruntimecontract.Contract, prepared preparedSlot, lookup func(string) (string, bool)) ([]string, error) {
+	return loginEnvironmentForPlatform(runtime.GOOS, provider, contract, prepared, lookup, manageduserhome.Current)
+}
+
+func loginEnvironmentForPlatform(
+	goos string,
+	provider materialize.Provider,
+	contract managedruntimecontract.Contract,
+	prepared preparedSlot,
+	lookup func(string) (string, bool),
+	currentUserHome func() (string, error),
+) ([]string, error) {
 	environment := make([]string, 0, len(ambientEnvironmentAllowlist)+8)
 	for _, name := range ambientEnvironmentAllowlist {
 		if value, ok := lookup(name); ok {
@@ -256,8 +357,19 @@ func loginEnvironment(provider materialize.Provider, prepared preparedSlot, look
 			environment = append(environment, name+"="+value)
 		}
 	}
+	home := prepared.slotHome
+	if goos == "darwin" && provider == materialize.ProviderClaude && contract == managedruntimecontract.KagentClaudeV1 {
+		if currentUserHome == nil {
+			return nil, fmt.Errorf("resolve current OS user home for managed Claude Keychain: resolver is unavailable")
+		}
+		var err error
+		home, err = currentUserHome()
+		if err != nil {
+			return nil, fmt.Errorf("resolve current OS user home for managed Claude Keychain: %w", err)
+		}
+	}
 	environment = append(environment,
-		"HOME="+prepared.slotHome,
+		"HOME="+home,
 		"TMPDIR="+prepared.slotHome,
 		"TMP="+prepared.slotHome,
 		"TEMP="+prepared.slotHome,
@@ -305,7 +417,7 @@ func cancelProcess(process runner.Process, timeout time.Duration) error {
 		if err := process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 			return errors.New("provider login process group could not be killed")
 		}
-		return nil
+		return waitForProcessGroupExit(process)
 	case <-timer.C:
 		if err := process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 			return errors.New("provider login process group could not be killed")
@@ -314,7 +426,7 @@ func cancelProcess(process runner.Process, timeout time.Duration) error {
 		defer cleanup.Stop()
 		select {
 		case <-process.Done():
-			return nil
+			return waitForProcessGroupExit(process)
 		case <-cleanup.C:
 			return errors.New("provider login process group did not exit")
 		}

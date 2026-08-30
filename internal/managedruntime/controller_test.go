@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +16,10 @@ import (
 
 	"github.com/agent-substrate/substrate/pkg/proto/ateletpb"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedherder"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimecontract"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimepolicy"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedslotlock"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedtransport"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
 )
@@ -147,8 +152,10 @@ type fakeProcess struct {
 	mu             sync.Mutex
 	terminateCalls int
 	killCalls      int
+	waitGroupCalls int
 	err            error
 	terminateErr   error
+	waitGroupErr   error
 }
 
 type uncertainStartLauncher struct {
@@ -235,6 +242,13 @@ func (process *fakeProcess) Kill() error {
 	return nil
 }
 
+func (process *fakeProcess) WaitForProcessGroupExit(time.Duration) error {
+	process.mu.Lock()
+	defer process.mu.Unlock()
+	process.waitGroupCalls++
+	return process.waitGroupErr
+}
+
 func (process *fakeProcess) calls() (int, int) {
 	process.mu.Lock()
 	defer process.mu.Unlock()
@@ -245,6 +259,12 @@ func (process *fakeProcess) setTerminateError(err error) {
 	process.mu.Lock()
 	defer process.mu.Unlock()
 	process.terminateErr = err
+}
+
+func (process *fakeProcess) setWaitGroupError(err error) {
+	process.mu.Lock()
+	defer process.mu.Unlock()
+	process.waitGroupErr = err
 }
 
 func (process *fakeProcess) exit(err error) {
@@ -333,6 +353,9 @@ func TestNativeControllerJoinsExactStartAndStopsProcessGroup(t *testing.T) {
 		if !readinessTokenPattern.MatchString(environment[readinessEnvName]) {
 			t.Fatal("native command did not receive a valid readiness nonce")
 		}
+		if _, exposed := environment[transportEnvName]; exposed {
+			t.Fatal("legacy native command received the kagent-only transport token environment")
+		}
 		if environment["CODEX_HOME"] != config.Native.ProviderHome {
 			t.Fatal("Codex child did not receive its exact private provider home")
 		}
@@ -351,9 +374,9 @@ func TestNativeControllerJoinsExactStartAndStopsProcessGroup(t *testing.T) {
 			}
 		}
 	}
-	if calls := probe.calls(); len(calls) < 1 || len(calls) > 2 || calls[0].Endpoint != config.Native.ReadinessURL || !readinessTokenPattern.MatchString(calls[0].Token) || (len(calls) == 2 && calls[1] != calls[0]) {
+	if calls := probe.calls(); len(calls) < 1 || len(calls) > 2 || calls[0].Endpoint != config.Native.ReadinessURL || !readinessTokenPattern.MatchString(calls[0].ReadinessToken) || calls[0].TransportToken != calls[0].ReadinessToken || (len(calls) == 2 && calls[1] != calls[0]) {
 		t.Fatalf("readiness calls = %#v", calls)
-	} else if environmentMap(t, executor.startCommands()[0].Environment)[readinessEnvName] != calls[0].Token {
+	} else if environmentMap(t, executor.startCommands()[0].Environment)[readinessEnvName] != calls[0].ReadinessToken {
 		t.Fatal("native readiness probe was not fenced to the child nonce")
 	}
 
@@ -365,6 +388,323 @@ func TestNativeControllerJoinsExactStartAndStopsProcessGroup(t *testing.T) {
 	}
 	if terminate, kill := process.calls(); terminate != 1 || kill != 1 {
 		t.Fatalf("process Terminate/Kill calls = %d/%d, want 1/1", terminate, kill)
+	}
+}
+
+func TestNativeKagentCodexPreparedABIUsesOnlyOwnerBoundValues(t *testing.T) {
+	config := kagentNativeConfigForTest(t)
+	t.Setenv("OPENAI_API_KEY", "ambient-secret-must-not-pass")
+	t.Setenv("CODEX_ACCESS_TOKEN", "ambient-token-must-not-pass")
+	t.Setenv("CODEX_HOME", filepath.Join(t.TempDir(), ".codex"))
+	t.Setenv(readinessEnvName, "ambient-readiness-must-not-pass")
+	t.Setenv(transportEnvName, "ambient-transport-must-not-pass")
+	activation := captureActivationWithContract(
+		t, materialize.ProviderCodex, managedruntimecontract.KagentCodexV1,
+		testActorUID, testImage, validKagentCodexConfigJSON(), 0, 0,
+	)
+	arguments, err := nativeArguments(config, activation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := strings.TrimPrefix(activation.Digest(), "sha256:")
+	dataDirectory := filepath.Join(config.SlotDirectory, "activations", activation.ActorUID, digest)
+	wantArguments := []string{
+		"--mode=external-host",
+		"--data-dir=" + dataDirectory,
+		"--workspace=" + config.Workspace,
+		"--skill-repository-prefix=registry.example/coding-agent/skills/",
+		"--codex-home=" + config.Native.ProviderHome,
+		"--port=18081",
+		"--codex-bin=" + config.Native.ProviderExecutable,
+	}
+	if !reflect.DeepEqual(arguments, wantArguments) {
+		t.Fatalf("kagent Codex arguments = %#v", arguments)
+	}
+	dataInfo, err := os.Lstat(dataDirectory)
+	if err != nil || !dataInfo.IsDir() || dataInfo.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("activation-private data directory = %v, %v", dataInfo, err)
+	}
+	marker := filepath.Join(config.Native.ProviderHome, kagentCodexHomeMarker)
+	markerInfo, err := os.Lstat(marker)
+	if err != nil || !markerInfo.Mode().IsRegular() || markerInfo.Mode().Perm() != 0o600 || markerInfo.Size() != 0 {
+		t.Fatalf("provider-home marker = %v, %v", markerInfo, err)
+	}
+	tokens := nativeLaunchTokens{readiness: strings.Repeat("a", 64), transport: strings.Repeat("b", 64)}
+	environmentValues, err := nativeEnvironment(config, activation, tokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+	environment := environmentMap(t, environmentValues)
+	if environment["KAGENT_CONFIG_JSON"] != string(activation.ConfigJSON) || environment["KAGENT_AGENT_CARD_JSON"] != string(activation.AgentCardJSON) ||
+		!readinessTokenPattern.MatchString(environment[readinessEnvName]) || !readinessTokenPattern.MatchString(environment[transportEnvName]) {
+		t.Fatal("kagent Codex declarative environment is incomplete")
+	}
+	for _, forbidden := range []string{"OPENAI_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_HOME", "CODEX_BIN", "CLAUDE_CONFIG_DIR", "CLAUDE_BIN"} {
+		if _, exists := environment[forbidden]; exists {
+			t.Fatalf("kagent Codex inherited forbidden environment %q", forbidden)
+		}
+	}
+	if environment[readinessEnvName] != tokens.readiness || environment[transportEnvName] != tokens.transport || environment[readinessEnvName] == environment[transportEnvName] {
+		t.Fatal("kagent Codex launch tokens are missing or not domain-separated")
+	}
+}
+
+func TestKagentExternalNativeRequiresExplicitHostReadConsent(t *testing.T) {
+	config := kagentNativeConfigForTest(t)
+	config.Native.HostFilesystemAccess = ""
+	if _, err := NewSlotController(config, &fakeExecutor{lookPath: config.Native.Executable}, &fakeProbe{}); err == nil || !strings.Contains(err.Error(), "explicit local-owner host-read consent") {
+		t.Fatalf("NewSlotController() without host-read consent error = %v", err)
+	}
+}
+
+func TestNativeLaunchTokensSeparateKagentDomainsAndPreserveLegacyABI(t *testing.T) {
+	for range 64 {
+		tokens, err := newNativeLaunchTokens(managedruntimecontract.KagentCodexV1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !readinessTokenPattern.MatchString(tokens.readiness) || !readinessTokenPattern.MatchString(tokens.transport) {
+			t.Fatal("kagent Codex launch tokens are malformed")
+		}
+		if tokens.readiness == tokens.transport {
+			t.Fatal("kagent Codex readiness and transport tokens were equal")
+		}
+	}
+	legacy, err := newNativeLaunchTokens(managedruntimecontract.ClientLocalV2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !readinessTokenPattern.MatchString(legacy.readiness) || legacy.transport != legacy.readiness {
+		t.Fatal("legacy native launch did not preserve its single-token ABI")
+	}
+}
+
+func TestNativeLaunchTokenSeparationRetriesCollisionsAndFailsClosed(t *testing.T) {
+	readiness := strings.Repeat("a", 64)
+	transport := strings.Repeat("b", 64)
+	transportCalls := 0
+	tokens, err := newNativeLaunchTokensWithGenerators(
+		managedruntimecontract.KagentCodexV1,
+		func() (string, error) { return readiness, nil },
+		func() (string, error) {
+			transportCalls++
+			if transportCalls == 1 {
+				return readiness, nil
+			}
+			return transport, nil
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if transportCalls != 2 || tokens.readiness != readiness || tokens.transport != transport {
+		t.Fatalf("collision retry used %d transport generations, want 2", transportCalls)
+	}
+	if _, err := newNativeLaunchTokensWithGenerators(
+		managedruntimecontract.KagentCodexV1,
+		func() (string, error) { return readiness, nil },
+		func() (string, error) { return readiness, nil },
+	); err == nil {
+		t.Fatal("persistent readiness/transport collision did not fail closed")
+	}
+}
+
+func TestNativeKagentCodexEnvironmentRejectsEqualLaunchTokens(t *testing.T) {
+	config := kagentNativeConfigForTest(t)
+	activation := captureActivationWithContract(
+		t, materialize.ProviderCodex, managedruntimecontract.KagentCodexV1,
+		testActorUID, testImage, validKagentCodexConfigJSON(), 0, 0,
+	)
+	equal := strings.Repeat("a", 64)
+	if _, err := nativeEnvironment(config, activation, nativeLaunchTokens{readiness: equal, transport: equal}); err == nil {
+		t.Fatal("kagent Codex environment accepted equal readiness and transport tokens")
+	}
+}
+
+func TestNativeKagentCodexLaunchesOwnerPinnedAdapterAndWaitsForReadiness(t *testing.T) {
+	if err := validateKagentCodexPlatform(runtime.GOOS); err != nil {
+		t.Skipf("kagent Codex native launch is unavailable on %s", runtime.GOOS)
+	}
+	config := kagentNativeConfigForTest(t)
+	process := newFakeProcess()
+	executor := &fakeExecutor{lookPath: config.Native.Executable, start: func(context.Context, runner.Command) (runner.Process, error) {
+		return process, nil
+	}}
+	probe := &fakeProbe{}
+	controller, err := NewSlotController(config, executor, probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activation := captureActivationWithContract(
+		t, materialize.ProviderCodex, managedruntimecontract.KagentCodexV1,
+		testActorUID, testImage, validKagentCodexConfigJSON(), 0, 0,
+	)
+	if err := controller.Start(context.Background(), activation); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	commands := executor.startCommands()
+	if len(commands) != 1 {
+		t.Fatalf("kagent Codex start commands = %d, want 1", len(commands))
+	}
+	command := commands[0]
+	digest := strings.TrimPrefix(activation.Digest(), "sha256:")
+	wantArguments := []string{
+		"--mode=external-host",
+		"--data-dir=" + filepath.Join(config.SlotDirectory, "activations", activation.ActorUID, digest),
+		"--workspace=" + config.Workspace,
+		"--skill-repository-prefix=registry.example/coding-agent/skills/",
+		"--codex-home=" + config.Native.ProviderHome,
+		"--port=18081",
+		"--codex-bin=" + config.Native.ProviderExecutable,
+	}
+	if command.Path != config.Native.Executable || command.Directory != config.Workspace || !reflect.DeepEqual(command.Arguments, wantArguments) {
+		t.Fatalf("kagent Codex owner-controlled command mismatch: path=%q directory=%q args=%#v", command.Path, command.Directory, command.Arguments)
+	}
+	environment := environmentMap(t, command.Environment)
+	if environment[readinessEnvName] == environment[transportEnvName] || !readinessTokenPattern.MatchString(environment[readinessEnvName]) || !readinessTokenPattern.MatchString(environment[transportEnvName]) {
+		t.Fatal("kagent Codex launch tokens are missing or not separated")
+	}
+	calls := probe.calls()
+	if len(calls) != 1 || calls[0].TransportProtocol != managedtransport.ProtocolV2 || calls[0].ReadinessToken != environment[readinessEnvName] || calls[0].TransportToken != environment[transportEnvName] {
+		t.Fatal("kagent Codex readiness did not use the exact transport-v2 launch identity")
+	}
+	for _, path := range []string{
+		filepath.Join(config.SlotDirectory, "activations", activation.ActorUID, digest),
+		filepath.Join(config.Native.ProviderHome, kagentCodexHomeMarker),
+	} {
+		if _, err := os.Lstat(path); err != nil {
+			t.Fatalf("prepared launch path %q: %v", path, err)
+		}
+	}
+	if err := controller.Stop(context.Background(), activation); err != nil {
+		t.Fatalf("Stop() error = %v", err)
+	}
+}
+
+func TestNativeKagentCodexFailedChildPreflightCannotCommitReadiness(t *testing.T) {
+	if err := validateKagentCodexPlatform(runtime.GOOS); err != nil {
+		t.Skipf("kagent Codex native launch is unavailable on %s", runtime.GOOS)
+	}
+	config := kagentNativeConfigForTest(t)
+	process := newFakeProcess()
+	executor := &fakeExecutor{lookPath: config.Native.Executable, start: func(context.Context, runner.Command) (runner.Process, error) {
+		return process, nil
+	}}
+	controller, err := NewSlotController(config, executor, &fakeProbe{err: errors.New("adapter preflight did not bind readiness")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	activation := captureActivationWithContract(
+		t, materialize.ProviderCodex, managedruntimecontract.KagentCodexV1,
+		testActorUID, testImage, validKagentCodexConfigJSON(), 0, 0,
+	)
+	if err := controller.Start(context.Background(), activation); err == nil || !strings.Contains(err.Error(), "readiness failed") {
+		t.Fatalf("Start() error = %v, want failed readiness", err)
+	}
+	if terminate, kill := process.calls(); terminate != 1 || kill != 1 {
+		t.Fatalf("failed preflight process Terminate/Kill = %d/%d, want 1/1", terminate, kill)
+	}
+	controller.mu.Lock()
+	active := controller.active
+	controller.mu.Unlock()
+	if active != nil {
+		t.Fatal("failed kagent Codex child preflight committed an active runtime")
+	}
+}
+
+func TestKagentCodexNativePlatformFailsClosedOnWindows(t *testing.T) {
+	for _, supported := range []string{"darwin", "linux"} {
+		if err := validateKagentCodexPlatform(supported); err != nil {
+			t.Fatalf("validateKagentCodexPlatform(%q) = %v", supported, err)
+		}
+	}
+	for _, unsupported := range []string{"windows", "freebsd", ""} {
+		if err := validateKagentCodexPlatform(unsupported); !errors.Is(err, ErrKagentCodexPlatform) {
+			t.Fatalf("validateKagentCodexPlatform(%q) = %v, want ErrKagentCodexPlatform", unsupported, err)
+		}
+	}
+}
+
+func TestNativeKagentCodexRejectsUntrustedProviderHomeMarker(t *testing.T) {
+	tests := []struct {
+		name    string
+		prepare func(*testing.T, string)
+	}{
+		{name: "symlink", prepare: func(t *testing.T, marker string) {
+			target := filepath.Join(t.TempDir(), "target")
+			if err := os.WriteFile(target, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, marker); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "group readable", prepare: func(t *testing.T, marker string) {
+			if err := os.WriteFile(marker, nil, 0o640); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "nonempty", prepare: func(t *testing.T, marker string) {
+			if err := os.WriteFile(marker, []byte("not-a-credential"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			config := kagentNativeConfigForTest(t)
+			test.prepare(t, filepath.Join(config.Native.ProviderHome, kagentCodexHomeMarker))
+			if err := ensureKagentCodexHomeMarker(config.Native.ProviderHome); err == nil || !strings.Contains(err.Error(), "provider-home marker") {
+				t.Fatalf("ensureKagentCodexHomeMarker() error = %v", err)
+			}
+		})
+	}
+}
+
+func TestNativeKagentCodexDataDirectoryIsAssignmentSpecific(t *testing.T) {
+	config := kagentNativeConfigForTest(t)
+	first := captureActivationWithContract(
+		t, materialize.ProviderCodex, managedruntimecontract.KagentCodexV1,
+		testActorUID, testImage, validKagentCodexConfigJSON(), 0, 0,
+	)
+	secondActorUID := "33333333-3333-4333-8333-333333333333"
+	second := captureActivationWithContract(
+		t, materialize.ProviderCodex, managedruntimecontract.KagentCodexV1,
+		secondActorUID, testImage, validKagentCodexConfigJSON(), 0, 0,
+	)
+	firstArguments, err := nativeArguments(config, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondArguments, err := nativeArguments(config, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstArguments[1] == secondArguments[1] || !strings.Contains(firstArguments[1], testActorUID) || !strings.Contains(secondArguments[1], secondActorUID) {
+		t.Fatalf("assignment data arguments = %q / %q", firstArguments[1], secondArguments[1])
+	}
+}
+
+func TestNativeKagentCodexRejectsSharedProviderHome(t *testing.T) {
+	config := nativeConfigForTest(t)
+	config.RuntimeContract = managedruntimecontract.KagentCodexV1
+	config.Native.Arguments = nil
+	if _, err := NewSlotController(config, &fakeExecutor{lookPath: config.Native.Executable}, &fakeProbe{}); err == nil || !strings.Contains(err.Error(), "dedicated per-slot provider home") {
+		t.Fatalf("NewSlotController(shared provider home) error = %v", err)
+	}
+}
+
+func TestNativeKagentCodexRejectsIPv6LoopbackReadinessWithoutChangingLegacy(t *testing.T) {
+	kagentConfig := kagentNativeConfigForTest(t)
+	kagentConfig.Native.ReadinessURL = "http://[::1]:18081/readyz"
+	if _, err := canonicalConfig(kagentConfig); err == nil || !strings.Contains(err.Error(), "literal 127.0.0.1") {
+		t.Fatalf("canonicalConfig(kagent ::1 readiness) error = %v", err)
+	}
+
+	legacyConfig := nativeConfigForTest(t)
+	legacyConfig.Native.ReadinessURL = "http://[::1]:18081/readyz"
+	if _, err := canonicalConfig(legacyConfig); err != nil {
+		t.Fatalf("canonicalConfig(legacy ::1 readiness) = %v", err)
 	}
 }
 
@@ -406,6 +746,30 @@ func TestNativeControllerRejectsUnsupportedOrUnenforceableActivation(t *testing.
 	}
 	if len(executor.startCommands()) != 0 {
 		t.Fatal("native executor was called for rejected activation")
+	}
+}
+
+func TestKagentExternalRuntimeConfigAcceptsOnlyOwnerImageRepositorySkills(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		runtime  materialize.Provider
+		contract managedruntimecontract.Contract
+		base     string
+	}{
+		{name: "codex", runtime: materialize.ProviderCodex, contract: managedruntimecontract.KagentCodexV1, base: string(validKagentCodexConfigJSON())},
+		{name: "claude", runtime: materialize.ProviderClaude, contract: managedruntimecontract.KagentClaudeV1, base: string(validKagentClaudeConfigJSON())},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pinned := strings.Replace(test.base, `}}}`, `},"skills":[{"name":"review","source":{"oci":"registry.example/coding-agent/skills/review@sha256:`+strings.Repeat("a", 64)+`"}}]}}`, 1)
+			prefix := "registry.example/coding-agent/skills/"
+			if err := validateRuntimeConfig([]byte(pinned), test.runtime, test.contract, prefix); err != nil {
+				t.Fatalf("validateRuntimeConfig() error = %v", err)
+			}
+			foreign := strings.Replace(pinned, "registry.example/coding-agent/skills", "registry.example/sibling/skills", 1)
+			if err := validateRuntimeConfig([]byte(foreign), test.runtime, test.contract, prefix); err == nil || !strings.Contains(err.Error(), "not allowed") {
+				t.Fatalf("foreign repository error = %v", err)
+			}
+		})
 	}
 }
 
@@ -764,6 +1128,7 @@ func TestControllerDoesNotReportAnUncertainFailedStopAsRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 	process.setTerminateError(errors.New("uncertain termination"))
+	process.setWaitGroupError(errors.New("process group remains observable"))
 	if err := controller.Stop(context.Background(), activation); err == nil {
 		t.Fatal("Stop() unexpectedly succeeded")
 	}
@@ -771,6 +1136,7 @@ func TestControllerDoesNotReportAnUncertainFailedStopAsRunning(t *testing.T) {
 		t.Fatalf("Start() after uncertain Stop = %v, want ErrLifecycleUnknown", err)
 	}
 	process.setTerminateError(nil)
+	process.setWaitGroupError(nil)
 	if err := controller.Stop(context.Background(), activation); err != nil {
 		t.Fatalf("retried Stop() error = %v", err)
 	}
@@ -831,6 +1197,41 @@ func TestDrainPermanentlyFencesConcurrentAndFutureStarts(t *testing.T) {
 	}
 	if err := controller.Start(context.Background(), activation); !errors.Is(err, ErrControllerDraining) {
 		t.Fatalf("Start after Drain = %v, want ErrControllerDraining", err)
+	}
+}
+
+func TestDrainQuarantinesSlotWhenNativeProcessGroupExitCannotBeProven(t *testing.T) {
+	config := nativeConfigForTest(t)
+	process := newFakeProcess()
+	executor := &fakeExecutor{lookPath: config.Native.Executable, start: func(context.Context, runner.Command) (runner.Process, error) {
+		return process, nil
+	}}
+	controller, err := NewSlotController(config, executor, &fakeProbe{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		controller.mu.Lock()
+		lock := controller.slotLock
+		controller.slotLock = nil
+		controller.mu.Unlock()
+		if lock != nil {
+			_ = lock.Release()
+		}
+	})
+	activation := captureActivation(t, materialize.ProviderCodex, testActorUID, testImage, validConfigJSON(materialize.ProviderCodex), 0, 0)
+	if err := controller.Start(t.Context(), activation); err != nil {
+		t.Fatal(err)
+	}
+	process.setWaitGroupError(errors.New("descendant group still exists"))
+	if err := controller.Drain(t.Context()); !errors.Is(err, ErrNativeProcessGroupUncertain) {
+		t.Fatalf("Drain() = %v, want ErrNativeProcessGroupUncertain", err)
+	}
+	if next, err := NewSlotController(config, executor, &fakeProbe{}); !errors.Is(err, managedslotlock.ErrQuarantined) {
+		if next != nil {
+			_ = next.Drain(t.Context())
+		}
+		t.Fatalf("controller after uncertain Drain = %v, want ErrQuarantined", err)
 	}
 }
 
@@ -922,6 +1323,24 @@ func nativeConfigForTest(t *testing.T) Config {
 	}
 }
 
+func kagentNativeConfigForTest(t *testing.T) Config {
+	t.Helper()
+	config := nativeConfigForTest(t)
+	providerRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	providerHome := filepath.Join(providerRoot, config.SlotID)
+	if err := os.Mkdir(providerHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	config.RuntimeContract = managedruntimecontract.KagentCodexV1
+	config.Native.ProviderHome = providerHome
+	config.Native.Arguments = nil
+	config.Native.HostFilesystemAccess = managedruntimepolicy.HostFilesystemAccessRead
+	return config
+}
+
 func dockerConfigForTest(t *testing.T) Config {
 	t.Helper()
 	t.Setenv("DOCKER_HOST", "")
@@ -960,9 +1379,13 @@ func createSlot(t *testing.T, slotID string, native bool) (string, string) {
 }
 
 func captureActivation(t *testing.T, runtime materialize.Provider, actorUID, image string, config []byte, cpu, memory int64) managedherder.Activation {
+	return captureActivationWithContract(t, runtime, managedruntimecontract.ClientLocalV2, actorUID, image, config, cpu, memory)
+}
+
+func captureActivationWithContract(t *testing.T, runtime materialize.Provider, contract managedruntimecontract.Contract, actorUID, image string, config []byte, cpu, memory int64) managedherder.Activation {
 	t.Helper()
 	capture := &activationCapture{}
-	service, err := managedherder.NewService(runtime, capture)
+	service, err := managedherder.NewServiceWithContract(runtime, contract, capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1011,7 +1434,11 @@ func validConfigJSON(runtime materialize.Provider) []byte {
 	if runtime == materialize.ProviderClaude {
 		return []byte(`{"version":"v2","runtime":"claude","root":{"templateName":"agent-template","model":{"provider":"Anthropic","name":"claude-sonnet"}}}`)
 	}
-	return []byte(fmt.Sprintf(`{"version":"v2","runtime":"%s","root":{"templateName":"agent-template","model":{"provider":"%s","name":"gpt-5","reasoningEffort":"high"}}}`, runtime, provider))
+	return []byte(fmt.Sprintf(`{"version":"v2","runtime":"%s","root":{"templateName":"agent-template","model":{"provider":"%s","name":"gpt-5","reasoningEffort":"max","serviceTier":"fast"}}}`, runtime, provider))
+}
+
+func validKagentCodexConfigJSON() []byte {
+	return []byte(`{"version":"v2","runtime":"codex","root":{"templateName":"agent-template","instruction":"Stay scoped.","model":{"provider":"OpenAI","name":"gpt-5.6-sol","reasoningEffort":"ultra","serviceTier":"fast"}}}`)
 }
 
 func configWithRootSuffix(suffix string) string {

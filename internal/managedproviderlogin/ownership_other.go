@@ -8,3 +8,5 @@ import "os"
 // ownership implementation.
 func fileOwnedByCurrentUser(os.FileInfo) bool { return false }
 func fileOwnedByTrustedUser(os.FileInfo) bool { return false }
+
+func fileLinkCountOne(os.FileInfo) bool { return false }

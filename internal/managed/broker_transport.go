@@ -52,6 +52,12 @@ func NewBrokerTransportConfig(profile ClusterProfile) (BrokerTransportConfig, er
 // topology and must not be logged.
 func (config BrokerTransportConfig) Target() string { return config.target }
 
+// Authority returns the verified DNS identity used as HTTP/2 :authority. It
+// deliberately matches TLS ServerName so an IP or private endpoint with an
+// explicit gateway name cannot verify one host while being routed as another.
+// Like Target, it may reveal private topology and must not be logged.
+func (config BrokerTransportConfig) Authority() string { return config.serverName }
+
 // TLSConfig returns a fresh configuration on every call. The caller may
 // mutate it without changing the trusted source configuration.
 func (config BrokerTransportConfig) TLSConfig() (*tls.Config, error) {

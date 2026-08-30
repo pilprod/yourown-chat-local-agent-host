@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"time"
 )
 
 const maxCommandOutputBytes = 64 << 10
@@ -46,6 +47,13 @@ type Process interface {
 	Err() error
 	Terminate() error
 	Kill() error
+}
+
+// ProcessGroupWaiter is the stronger optional capability required before a
+// caller mutates state that surviving descendants could still reach. A
+// successful Kill signal alone does not prove the group has disappeared.
+type ProcessGroupWaiter interface {
+	WaitForProcessGroupExit(time.Duration) error
 }
 
 // Executor is dependency-injected so runner tests and callers do not need a

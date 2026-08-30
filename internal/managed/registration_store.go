@@ -600,6 +600,10 @@ func decodeRegistrationState(raw []byte) (RegistrationState, error) {
 }
 
 func decodeRegistrationFields(raw []byte) (map[string]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return nil, fmt.Errorf("managed registration state must be one JSON object")
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	opening, err := decoder.Token()
 	if err != nil || opening != json.Delim('{') {
@@ -629,6 +633,9 @@ func decodeRegistrationFields(raw []byte) (map[string]json.RawMessage, error) {
 		}
 		var value json.RawMessage
 		if err := decoder.Decode(&value); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil, fmt.Errorf("managed registration state must be one JSON object")
+			}
 			return nil, fmt.Errorf("decode managed registration state: %w", err)
 		}
 		fields[key] = value

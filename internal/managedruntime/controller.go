@@ -26,7 +26,11 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedconfig"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedherder"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimecontract"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimepolicy"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedslotlock"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedtransport"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
@@ -36,6 +40,8 @@ import (
 const (
 	activationConfigVersion = "v2"
 	readinessPath           = "/readyz"
+	readinessEnvName        = "YOUROWN_CHAT_READINESS_TOKEN"
+	transportEnvName        = "YOUROWN_CHAT_TRANSPORT_TOKEN"
 	readinessTimeout        = 30 * time.Second
 	defaultStopTimeout      = 30 * time.Second
 	maximumStopTimeout      = 5 * time.Minute
@@ -43,17 +49,22 @@ const (
 )
 
 var (
-	slotIDPattern              = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
-	pinnedImagePattern         = regexp.MustCompile(`^[^\s@]+@sha256:[0-9a-f]{64}$`)
-	modelEffortPattern         = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
-	objectNamePattern          = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$`)
-	readinessTokenPattern      = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	ErrSlotBusy                = errors.New("managed runtime slot is busy with another activation")
-	ErrActivation              = errors.New("managed runtime activation does not match the active slot")
-	ErrLifecycleUnknown        = managedherder.ErrRuntimeLifecycleUnknown
-	ErrControllerDraining      = errors.New("managed runtime controller is permanently draining")
-	ErrUnsupportedInput        = errors.New("managed runtime declarative input is not materialized locally")
-	ErrActorRuntimeUnavailable = errors.New("managed Actor runtime is unavailable")
+	slotIDPattern                  = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	pinnedImagePattern             = regexp.MustCompile(`^[^\s@]+@sha256:[0-9a-f]{64}$`)
+	modelEffortPattern             = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+	objectNamePattern              = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$`)
+	readinessTokenPattern          = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	ErrSlotBusy                    = managedslotlock.ErrBusy
+	ErrActivation                  = errors.New("managed runtime activation does not match the active slot")
+	ErrLifecycleUnknown            = managedherder.ErrRuntimeLifecycleUnknown
+	ErrControllerDraining          = errors.New("managed runtime controller is permanently draining")
+	ErrUnsupportedInput            = errors.New("managed runtime declarative input is not materialized locally")
+	ErrActorRuntimeUnavailable     = errors.New("managed Actor runtime is unavailable")
+	ErrKagentExternalPlatform      = errors.New("native kagent external-host mode requires Linux or macOS")
+	ErrNativeProcessGroupUncertain = errors.New("native managed runtime process-group cleanup is uncertain")
+	// ErrKagentCodexPlatform is retained for compatibility with callers that
+	// predate the shared Codex/Claude external-host platform gate.
+	ErrKagentCodexPlatform = ErrKagentExternalPlatform
 )
 
 // Config is one local-owner slot policy. It contains no cluster desired state
@@ -62,18 +73,20 @@ type Config struct {
 	SlotID string
 	// Generation is the nonzero Broker Ready session_generation that owns the
 	// slot. It is never a client-local launch counter.
-	Generation    uint64
-	Runtime       materialize.Provider
-	Launcher      runner.Mode
-	SlotDirectory string
-	Workspace     string
-	Native        NativeConfig
-	Docker        DockerConfig
+	Generation      uint64
+	Runtime         materialize.Provider
+	RuntimeContract managedruntimecontract.Contract
+	Launcher        runner.Mode
+	SlotDirectory   string
+	Workspace       string
+	Native          NativeConfig
+	Docker          DockerConfig
 }
 
-// NativeConfig maps one portable, digest-pinned image identity to a locally
-// approved runtime executable. Arguments and the readiness endpoint are local
-// owner policy and cannot be supplied by WorkloadSpec.
+// NativeConfig maps one digest-pinned image identity to a locally approved
+// runtime executable. Legacy arguments and the readiness endpoint are local
+// owner policy; the kagent Codex contract constructs its arguments internally.
+// WorkloadSpec cannot supply either form.
 type NativeConfig struct {
 	Image              string
 	Executable         string
@@ -82,6 +95,9 @@ type NativeConfig struct {
 	Arguments          []string
 	ReadinessURL       string
 	StopTimeout        time.Duration
+	// HostFilesystemAccess is an explicit local-owner opt-in required before a
+	// cluster-selected skill can run in a native process with host-readable tools.
+	HostFilesystemAccess string
 }
 
 // DockerConfig maps exactly one digest-pinned owner-approved image and permits
@@ -96,16 +112,20 @@ type DockerConfig struct {
 }
 
 // ReadinessExpectation binds a readiness response to the exact process or
-// container started for this activation. Token is local lifecycle state and
-// must never be logged or serialized into cluster desired state.
+// container started for this activation. ReadinessToken authenticates the
+// /readyz response while TransportToken keys the selected connection
+// authentication protocol. Both are local lifecycle state and must never be
+// logged or serialized into cluster desired state.
 type ReadinessExpectation struct {
-	Endpoint string
-	Token    string
+	Endpoint          string
+	ReadinessToken    string
+	TransportToken    string
+	TransportProtocol managedtransport.Protocol
 }
 
-// Format prevents the readiness nonce from entering generic logs.
+// Format prevents either nonce from entering generic logs.
 func (ReadinessExpectation) Format(output fmt.State, _ rune) {
-	_, _ = io.WriteString(output, "managed runtime readiness expectation [token redacted]")
+	_, _ = io.WriteString(output, "managed runtime readiness expectation [tokens redacted]")
 }
 
 // ReadinessProbe waits until the fixed local /readyz endpoint proves knowledge
@@ -119,11 +139,12 @@ type runtimeInstance interface {
 }
 
 type runtimeRoute struct {
-	slotID     string
-	generation uint64
-	activation string
-	endpoint   string
-	token      string
+	slotID         string
+	generation     uint64
+	activation     string
+	endpoint       string
+	transportToken string
+	protocol       managedtransport.Protocol
 }
 
 type routedRuntime interface {
@@ -136,6 +157,10 @@ type completionRuntime interface {
 
 type healthRuntime interface {
 	Check(context.Context) error
+}
+
+type cleanupStatusRuntime interface {
+	CleanupError() error
 }
 
 type launcher interface {
@@ -185,6 +210,28 @@ type SlotController struct {
 // launcher and acquires the owner-only cross-process slot lease. It performs no
 // process or Docker lifecycle operation.
 func NewSlotController(config Config, executor runner.Executor, probe ReadinessProbe) (*SlotController, error) {
+	return newSlotController(config, executor, probe, nil, false)
+}
+
+// NewSlotControllerWithActorEgress constructs the production ExternalSlot
+// controller. Kagent external native runtimes require the session-scoped
+// dialer; legacy and Docker launchers keep their existing network behavior.
+func NewSlotControllerWithActorEgress(
+	config Config,
+	executor runner.Executor,
+	probe ReadinessProbe,
+	egress substrateclient.ActorEgressDialer,
+) (*SlotController, error) {
+	return newSlotController(config, executor, probe, egress, true)
+}
+
+func newSlotController(
+	config Config,
+	executor runner.Executor,
+	probe ReadinessProbe,
+	egress substrateclient.ActorEgressDialer,
+	requireManagedEgress bool,
+) (*SlotController, error) {
 	canonical, err := canonicalConfig(config)
 	if err != nil {
 		return nil, err
@@ -199,7 +246,10 @@ func NewSlotController(config Config, executor runner.Executor, probe ReadinessP
 	var selected launcher
 	switch canonical.Launcher {
 	case runner.ModeNative:
-		selected = &nativeLauncher{config: canonical, executor: executor, probe: probe}
+		if requireManagedEgress && managedruntimecontract.IsKagentExternal(canonical.RuntimeContract) && egress == nil {
+			return nil, fmt.Errorf("managed native Actor egress dialer is required")
+		}
+		selected = &nativeLauncher{config: canonical, executor: executor, probe: probe, actorEgress: egress}
 	case runner.ModeDocker:
 		selected = &dockerLauncher{config: canonical, executor: executor, probe: probe}
 	default:
@@ -216,9 +266,11 @@ func NewSlotController(config Config, executor runner.Executor, probe ReadinessP
 }
 
 // DialActorRuntime opens one activation-scoped connection to the exact active
-// runtime. It never retries or follows a replacement activation. The transport
-// token is written before any A2A bytes and the raw TCP connection is returned
-// so the ingress proxy retains CloseWrite half-close semantics.
+// runtime. It never retries or follows a replacement activation. Transport
+// authentication completes before any A2A bytes and the raw TCP connection is
+// returned so the ingress proxy retains CloseWrite half-close semantics. Kagent
+// Codex uses protocol v2 and requires server proof before this method returns;
+// legacy runtimes retain the one-way v1 preamble.
 func (controller *SlotController) DialActorRuntime(ctx context.Context, slotID string) (net.Conn, error) {
 	if controller == nil || ctx == nil || slotID != controller.config.SlotID {
 		return nil, ErrActorRuntimeUnavailable
@@ -268,7 +320,7 @@ func (controller *SlotController) DialActorRuntime(ctx context.Context, slotID s
 		_ = connection.Close()
 		return nil, ErrActorRuntimeUnavailable
 	}
-	if err := managedtransport.WritePreamble(ctx, connection, route.token); err != nil {
+	if err := managedtransport.AuthenticateClient(ctx, connection, route.transportToken, route.protocol); err != nil {
 		_ = connection.Close()
 		if contextErr := ctx.Err(); contextErr != nil {
 			return nil, contextErr
@@ -290,7 +342,15 @@ func (controller *SlotController) DialActorRuntime(ctx context.Context, slotID s
 
 func validRuntimeRoute(config Config, activeKey string, route runtimeRoute) bool {
 	return route.slotID == config.SlotID && route.generation == config.Generation && route.activation == activeKey &&
-		readinessTokenPattern.MatchString(route.token) && validateReadinessURL(route.endpoint) == nil
+		readinessTokenPattern.MatchString(route.transportToken) && route.protocol == transportProtocol(config.RuntimeContract) &&
+		validateReadinessURL(route.endpoint) == nil
+}
+
+func transportProtocol(contract managedruntimecontract.Contract) managedtransport.Protocol {
+	if managedruntimecontract.IsKagentExternal(contract) {
+		return managedtransport.ProtocolV2
+	}
+	return managedtransport.ProtocolV1
 }
 
 func runtimeRouteAddress(endpoint string) (string, error) {
@@ -373,7 +433,7 @@ func (controller *SlotController) Start(ctx context.Context, activation managedh
 				controller.operation = current
 				controller.mu.Unlock()
 
-				cleanupErr := instance.Stop(ctx)
+				cleanupErr := controller.quarantineUncertainNativeCleanup(instance.Stop(ctx))
 				controller.mu.Lock()
 				if cleanupErr == nil {
 					controller.active = nil
@@ -403,6 +463,7 @@ func (controller *SlotController) Start(ctx context.Context, activation managedh
 		if launchErr != nil && instance != nil {
 			launchErr = errors.Join(launchErr, ErrLifecycleUnknown)
 		}
+		launchErr = controller.quarantineUncertainNativeCleanup(launchErr)
 		controller.mu.Lock()
 		var completion <-chan struct{}
 		if launchErr == nil {
@@ -426,11 +487,34 @@ func (controller *SlotController) Start(ctx context.Context, activation managedh
 
 func (controller *SlotController) observeCompletion(key string, instance runtimeInstance, completion <-chan struct{}) {
 	<-completion
+	completionErr := error(ErrLifecycleUnknown)
+	if status, ok := instance.(cleanupStatusRuntime); ok {
+		completionErr = errors.Join(completionErr, controller.quarantineUncertainNativeCleanup(status.CleanupError()))
+	}
 	controller.mu.Lock()
 	defer controller.mu.Unlock()
 	if controller.operation == nil && controller.active != nil && controller.active.key == key && controller.active.instance == instance {
-		controller.active.stopErr = ErrLifecycleUnknown
+		controller.active.stopErr = completionErr
 	}
+}
+
+// quarantineUncertainNativeCleanup converts an unprovable native process-group
+// stop into persistent fail-closed slot state. It may run after an unexpected
+// process exit as well as an explicit Stop/Drain, so it intentionally owns its
+// synchronization instead of relying on a particular controller operation.
+func (controller *SlotController) quarantineUncertainNativeCleanup(cleanupErr error) error {
+	if cleanupErr == nil || !errors.Is(cleanupErr, ErrNativeProcessGroupUncertain) {
+		return cleanupErr
+	}
+	controller.mu.Lock()
+	defer controller.mu.Unlock()
+	if controller.slotLock == nil {
+		return errors.Join(cleanupErr, fmt.Errorf("%w: local slot ownership is unavailable for quarantine", ErrLifecycleUnknown))
+	}
+	if err := controller.slotLock.Quarantine(); err != nil {
+		return errors.Join(cleanupErr, fmt.Errorf("%w: persist native process-group quarantine: %v", ErrLifecycleUnknown, err))
+	}
+	return errors.Join(cleanupErr, ErrLifecycleUnknown)
 }
 
 // Stop terminates only the exact active activation. A completed Stop is
@@ -481,7 +565,7 @@ func (controller *SlotController) Stop(ctx context.Context, activation managedhe
 		controller.operation = current
 		controller.mu.Unlock()
 
-		stopErr := instance.Stop(ctx)
+		stopErr := controller.quarantineUncertainNativeCleanup(instance.Stop(ctx))
 		controller.mu.Lock()
 		if stopErr == nil {
 			controller.active = nil
@@ -551,6 +635,7 @@ func (controller *SlotController) RecoverStop(ctx context.Context, activation ma
 		if ok {
 			recoverErr = recoverer.RecoverStop(ctx, activation)
 		}
+		recoverErr = controller.quarantineUncertainNativeCleanup(recoverErr)
 		controller.mu.Lock()
 		current.err = recoverErr
 		controller.operation = nil
@@ -593,7 +678,7 @@ func (controller *SlotController) Drain(ctx context.Context) error {
 		controller.operation = current
 		controller.mu.Unlock()
 
-		stopErr := active.instance.Stop(ctx)
+		stopErr := controller.quarantineUncertainNativeCleanup(active.instance.Stop(ctx))
 		controller.mu.Lock()
 		var lock *slotLifecycleLock
 		if stopErr == nil {
@@ -633,6 +718,15 @@ func canonicalConfig(config Config) (Config, error) {
 	if config.Runtime != materialize.ProviderCodex && config.Runtime != materialize.ProviderClaude {
 		return Config{}, fmt.Errorf("managed runtime provider must be codex or claude")
 	}
+	contract, err := managedruntimecontract.Normalize(config.RuntimeContract)
+	if err != nil {
+		return Config{}, err
+	}
+	if (contract == managedruntimecontract.KagentCodexV1 && config.Runtime != materialize.ProviderCodex) ||
+		(contract == managedruntimecontract.KagentClaudeV1 && config.Runtime != materialize.ProviderClaude) {
+		return Config{}, fmt.Errorf("kagent external runtime contract does not match the selected provider")
+	}
+	config.RuntimeContract = contract
 	if err := requireNormalizedAbsolute(config.SlotDirectory, "managed runtime slot directory"); err != nil {
 		return Config{}, err
 	}
@@ -660,11 +754,32 @@ func canonicalConfig(config Config) (Config, error) {
 		if err := requireNormalizedAbsolute(config.Native.ProviderHome, "native managed provider home"); err != nil {
 			return Config{}, err
 		}
+		if managedruntimecontract.IsKagentExternal(contract) && filepath.Base(config.Native.ProviderHome) != config.SlotID {
+			return Config{}, fmt.Errorf("kagent external runtime requires a dedicated per-slot provider home")
+		}
 		if err := validateFixedArguments(config.Native.Arguments); err != nil {
 			return Config{}, err
 		}
+		if managedruntimecontract.IsKagentExternal(contract) && len(config.Native.Arguments) != 0 {
+			return Config{}, fmt.Errorf("kagent external runtime arguments are constructed by the owner binding")
+		}
+		if config.Native.HostFilesystemAccess != "" && config.Native.HostFilesystemAccess != managedruntimepolicy.HostFilesystemAccessRead {
+			return Config{}, fmt.Errorf("native host filesystem access policy is invalid")
+		}
+		if managedruntimecontract.IsKagentExternal(contract) && config.Native.HostFilesystemAccess != managedruntimepolicy.HostFilesystemAccessRead {
+			return Config{}, fmt.Errorf("kagent external native runtime requires explicit local-owner host-read consent")
+		}
+		if !managedruntimecontract.IsKagentExternal(contract) && config.Native.HostFilesystemAccess != "" {
+			return Config{}, fmt.Errorf("native host filesystem access policy is supported only by kagent external runtimes")
+		}
 		if err := validateReadinessURL(config.Native.ReadinessURL); err != nil {
 			return Config{}, err
+		}
+		if managedruntimecontract.IsKagentExternal(contract) {
+			readinessURL, err := url.Parse(config.Native.ReadinessURL)
+			if err != nil || readinessURL.Hostname() != "127.0.0.1" {
+				return Config{}, fmt.Errorf("kagent external readiness URL must use the literal 127.0.0.1 host")
+			}
 		}
 		stop, err := canonicalStopTimeout(config.Native.StopTimeout)
 		if err != nil {
@@ -673,6 +788,9 @@ func canonicalConfig(config Config) (Config, error) {
 		config.Native.StopTimeout = stop
 		config.Native.Arguments = slices.Clone(config.Native.Arguments)
 	case runner.ModeDocker:
+		if contract != managedruntimecontract.ClientLocalV2 {
+			return Config{}, fmt.Errorf("kagent external runtime contract requires the native launcher")
+		}
 		if !emptyNativeConfig(config.Native) {
 			return Config{}, fmt.Errorf("Docker managed runtime must not contain native policy")
 		}
@@ -704,7 +822,7 @@ func canonicalConfig(config Config) (Config, error) {
 
 func emptyNativeConfig(config NativeConfig) bool {
 	return config.Image == "" && config.Executable == "" && config.ProviderExecutable == "" && config.ProviderHome == "" &&
-		config.Arguments == nil && config.ReadinessURL == "" && config.StopTimeout == 0
+		config.Arguments == nil && config.ReadinessURL == "" && config.StopTimeout == 0 && config.HostFilesystemAccess == ""
 }
 
 func canonicalStopTimeout(value time.Duration) (time.Duration, error) {
@@ -768,7 +886,15 @@ func validateActivation(config Config, activation managedherder.Activation) (str
 	if config.Launcher == runner.ModeNative && (activation.CPUMillis != 0 || activation.MemoryBytes != 0) {
 		return "", fmt.Errorf("native managed runtime cannot enforce WorkloadSpec CPU or memory limits")
 	}
-	if err := validatePortableConfig(activation.ConfigJSON, config.Runtime); err != nil {
+	allowedSkillRepositoryPrefix := ""
+	if managedruntimecontract.IsKagentExternal(config.RuntimeContract) && config.Native.HostFilesystemAccess == managedruntimepolicy.HostFilesystemAccessRead {
+		prefix, err := managedconfig.SkillRepositoryPrefixForRuntimeImage(activation.Image)
+		if err != nil {
+			return "", fmt.Errorf("derive owner-approved skill repository prefix: %w", err)
+		}
+		allowedSkillRepositoryPrefix = prefix
+	}
+	if err := validateRuntimeConfig(activation.ConfigJSON, config.Runtime, config.RuntimeContract, allowedSkillRepositoryPrefix); err != nil {
 		return "", err
 	}
 	if err := validateAgentCard(activation.AgentCardJSON); err != nil {
@@ -788,6 +914,35 @@ func validateActivation(config Config, activation managedherder.Activation) (str
 		return "", err
 	}
 	return want, nil
+}
+
+func validateRuntimeConfig(raw []byte, runtime materialize.Provider, contract managedruntimecontract.Contract, allowedSkillRepositoryPrefix string) error {
+	normalized, err := managedruntimecontract.Normalize(contract)
+	if err != nil {
+		return err
+	}
+	switch normalized {
+	case managedruntimecontract.ClientLocalV2:
+		return validatePortableConfig(raw, runtime)
+	case managedruntimecontract.KagentCodexV1:
+		if runtime != materialize.ProviderCodex {
+			return fmt.Errorf("kagent Codex config requires the codex provider")
+		}
+		if err := managedconfig.ValidateKagentCodexPortableV2ForRepositoryPrefix(raw, allowedSkillRepositoryPrefix); err != nil {
+			return fmt.Errorf("managed runtime kagent Codex config is invalid: %w", err)
+		}
+		return nil
+	case managedruntimecontract.KagentClaudeV1:
+		if runtime != materialize.ProviderClaude {
+			return fmt.Errorf("kagent Claude config requires the claude provider")
+		}
+		if err := managedconfig.ValidateKagentClaudePortableV2ForRepositoryPrefix(raw, allowedSkillRepositoryPrefix); err != nil {
+			return fmt.Errorf("managed runtime kagent Claude config is invalid: %w", err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("managed runtime contract is unsupported")
+	}
 }
 
 func validateTerminationDigest(activation managedherder.Activation) (string, error) {
@@ -837,6 +992,7 @@ type portableModel struct {
 	Provider        string `json:"provider"`
 	Name            string `json:"name"`
 	ReasoningEffort string `json:"reasoningEffort,omitempty"`
+	ServiceTier     string `json:"serviceTier,omitempty"`
 }
 
 func validatePortableConfig(raw []byte, runtime materialize.Provider) error {
@@ -862,13 +1018,16 @@ func validatePortableConfig(raw []byte, runtime materialize.Provider) error {
 	if config.Root.Model.Provider != wantProvider || errUnsafeIdentifier(config.Root.Model.Name, 256) {
 		return fmt.Errorf("managed runtime portable model is invalid")
 	}
-	if runtime == materialize.ProviderClaude && config.Root.Model.ReasoningEffort != "" {
-		return fmt.Errorf("managed runtime Claude effort is unsupported")
+	if runtime == materialize.ProviderClaude && (config.Root.Model.ReasoningEffort != "" || config.Root.Model.ServiceTier != "") {
+		return fmt.Errorf("managed runtime Claude effort and service tier are unsupported")
 	}
 	if runtime == materialize.ProviderCodex && config.Root.Model.ReasoningEffort != "" {
-		if !modelEffortPattern.MatchString(config.Root.Model.ReasoningEffort) || !slices.Contains([]string{"none", "minimal", "low", "medium", "high", "xhigh"}, config.Root.Model.ReasoningEffort) {
+		if !modelEffortPattern.MatchString(config.Root.Model.ReasoningEffort) || !slices.Contains([]string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}, config.Root.Model.ReasoningEffort) {
 			return fmt.Errorf("managed runtime Codex effort is invalid")
 		}
+	}
+	if runtime == materialize.ProviderCodex && config.Root.Model.ServiceTier != "" && config.Root.Model.ServiceTier != "fast" {
+		return fmt.Errorf("managed runtime Codex service tier is invalid")
 	}
 	canonical, err := json.Marshal(config)
 	if err != nil || !bytes.Equal(raw, canonical) {
@@ -1041,9 +1200,17 @@ func readinessContext(parent context.Context) (context.Context, context.CancelFu
 }
 
 func newReadinessToken() (string, error) {
+	return newManagedRuntimeToken("readiness")
+}
+
+func newTransportToken() (string, error) {
+	return newManagedRuntimeToken("transport")
+}
+
+func newManagedRuntimeToken(purpose string) (string, error) {
 	raw := make([]byte, 32)
 	if _, err := io.ReadFull(cryptorand.Reader, raw); err != nil {
-		return "", fmt.Errorf("generate managed runtime readiness token: %w", err)
+		return "", fmt.Errorf("generate managed runtime %s token: %w", purpose, err)
 	}
 	return hex.EncodeToString(raw), nil
 }

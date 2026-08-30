@@ -2,6 +2,7 @@ package substrateclient
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"errors"
 	"fmt"
 	"io"
@@ -22,7 +23,7 @@ import (
 )
 
 const (
-	externalProviderProtocolVersion uint32 = 2
+	externalProviderProtocolVersion uint32 = 3
 	maximumWireMessageBytes                = 1 << 20
 	maximumReadyOpenChannels        uint32 = 65535
 	maximumReadyDataBytes           uint32 = 65536
@@ -65,6 +66,22 @@ var (
 	// ErrSessionCleanup reports that one or more locally owned runtimes could
 	// not be stopped definitively after the Connect stream ended.
 	ErrSessionCleanup = errors.New("managed Substrate session cleanup failed")
+	// ErrSessionTransient marks a sanitized transport failure. A supervisor may
+	// mint a fresh grant only if the attempt never reached Ready. Once a Ready
+	// generation is lost, its local binding drains and recovery fails closed
+	// until the cluster can replay the exact existing Run desired state.
+	ErrSessionTransient = errors.New("managed Substrate session transport is temporarily unavailable")
+	// ErrSessionReplaced reports Broker ABORTED fencing by a newer generation.
+	// It is intentionally not reconnectable: automatically taking the
+	// generation back would make two clients sharing one registration livelock.
+	ErrSessionReplaced = errors.New("managed Substrate session was replaced")
+	// ErrActorEgressRejected reports a bounded server rejection without
+	// retaining the peer-supplied acknowledgement text.
+	ErrActorEgressRejected = errors.New("managed Substrate Actor egress was rejected")
+	// ErrActorEgressUnavailable reports that an authenticated Actor egress
+	// tunnel could not be established. Credential, TLS, and CONNECT details are
+	// deliberately not exposed to callers or logs.
+	ErrActorEgressUnavailable = errors.New("managed Substrate Actor egress is unavailable")
 )
 
 // ExecutionAcceptor serves one broker-opened EXECUTION_GRPC byte stream. The
@@ -96,10 +113,25 @@ type SessionBinding struct {
 	Shutdown  func(context.Context) error
 }
 
+// ActorEgressDialer opens one actor-authenticated CONNECT tunnel through the
+// fixed cluster gateway. destination is sent only after mTLS succeeds and is
+// never copied into OpenChannel.
+type ActorEgressDialer interface {
+	DialActorEgress(context.Context, string, ActorEgressIdentity, string) (net.Conn, error)
+}
+
+// ActorEgressIdentity is the exact active local Activation identity expected
+// in the server-signed actor certificate.
+type ActorEgressIdentity struct {
+	Atespace string
+	Name     string
+	UID      string
+}
+
 // SessionBindingFactory binds local slot controllers to the exact generation
 // returned in the first Ready frame. It must not start a replacement session
 // or retain the short-lived Connect credential.
-type SessionBindingFactory func(context.Context, uint64) (SessionBinding, error)
+type SessionBindingFactory func(context.Context, uint64, ActorEgressDialer) (SessionBinding, error)
 
 // RunSession consumes one short-lived SessionGrant and runs one authenticated
 // ExternalProviderBroker.Connect stream until its context or transport ends.
@@ -419,6 +451,7 @@ type liveSession struct {
 	maxOpen        uint32
 	maxData        uint32
 	activeChannels uint32
+	nextClientID   uint64
 	channels       map[uint64]*executionChannel
 }
 
@@ -429,13 +462,14 @@ func newLiveSession(
 	config preparedSession,
 ) *liveSession {
 	session := &liveSession{
-		ctx:        ctx,
-		cancel:     cancel,
-		stream:     stream,
-		config:     config,
-		sendQueue:  make(chan clientSendRequest, sessionSendQueueDepth),
-		senderDone: make(chan struct{}),
-		channels:   make(map[uint64]*executionChannel),
+		ctx:          ctx,
+		cancel:       cancel,
+		stream:       stream,
+		config:       config,
+		sendQueue:    make(chan clientSendRequest, sessionSendQueueDepth),
+		senderDone:   make(chan struct{}),
+		nextClientID: 1,
+		channels:     make(map[uint64]*executionChannel),
 	}
 	go session.runSender()
 	return session
@@ -477,7 +511,7 @@ func (session *liveSession) run(factory SessionBindingFactory) (func(context.Con
 		session.stateMu.Lock()
 		generation := session.generation
 		session.stateMu.Unlock()
-		binding, err := factory(session.ctx, generation)
+		binding, err := factory(session.ctx, generation, session)
 		shutdownBinding = binding.Shutdown
 		if err != nil {
 			return shutdownBinding, ErrSessionBinding
@@ -562,7 +596,10 @@ func (session *liveSession) applyServerFrame(frame *externalproviderpb.ServerFra
 		}
 		return session.applyServerHeartbeat(member.Heartbeat)
 	case *externalproviderpb.ServerFrame_OpenAck:
-		return protocolViolation("unsolicited server OpenAck")
+		if member == nil || member.OpenAck == nil {
+			return protocolViolation("server OpenAck frame is missing")
+		}
+		return session.applyServerOpenAck(member.OpenAck)
 	case *externalproviderpb.ServerFrame_Ready:
 		return protocolViolation("duplicate server Ready")
 	default:
@@ -579,12 +616,19 @@ const (
 )
 
 type executionChannel struct {
-	phase          executionChannelPhase
-	slotID         string
-	connection     *executionConn
-	cancel         context.CancelCauseFunc
-	localHalfClose bool
-	peerHalfClose  bool
+	phase                       executionChannelPhase
+	slotID                      string
+	connection                  *executionConn
+	cancel                      context.CancelCauseFunc
+	localHalfClose              bool
+	peerHalfClose               bool
+	localReset                  bool
+	peerResetSeen               bool
+	peerDataAfterLocalResetSeen bool
+	clientOpened                bool
+	actorEgressKey              *ecdsa.PrivateKey
+	actorEgressAck              chan actorEgressAckResult
+	actorIdentity               ActorEgressIdentity
 }
 
 func (session *liveSession) applyServerOpen(open *externalproviderpb.OpenChannel) error {
@@ -594,6 +638,9 @@ func (session *liveSession) applyServerOpen(open *externalproviderpb.OpenChannel
 	}
 	if _, advertised := session.config.slotSet[open.GetSlotId()]; !advertised {
 		return protocolViolation("server Open references an unknown slot")
+	}
+	if open.GetActorEgress() != nil {
+		return protocolViolation("server Open contains forbidden Actor egress credentials")
 	}
 
 	session.stateMu.Lock()
@@ -688,6 +735,19 @@ func (session *liveSession) applyServerData(data *externalproviderpb.ChannelData
 		session.stateMu.Unlock()
 		return protocolViolation("server Data exceeds max_data_bytes")
 	}
+	channel := session.channels[data.GetChannelId()]
+	// Mirror the server's bounded protocol-v3 preview allowance for one Data
+	// frame already in flight when the local Reset crossed the peer stream.
+	if channel != nil && channel.phase == executionChannelTerminal && channel.localReset &&
+		!channel.peerHalfClose && !channel.peerResetSeen {
+		if channel.peerDataAfterLocalResetSeen {
+			session.stateMu.Unlock()
+			return protocolViolation("server repeated Data after local Reset")
+		}
+		channel.peerDataAfterLocalResetSeen = true
+		session.stateMu.Unlock()
+		return nil
+	}
 	channel, err := session.acceptedServerChannelLocked(data.GetChannelId())
 	if err != nil {
 		session.stateMu.Unlock()
@@ -702,6 +762,7 @@ func (session *liveSession) applyServerData(data *externalproviderpb.ChannelData
 		session.stateMu.Unlock()
 		return nil
 	}
+	channel.localReset = true
 	session.terminalizeLocked(channel, ErrExecutionBackpressure)
 	session.stateMu.Unlock()
 	connection.fail(ErrExecutionBackpressure)
@@ -714,6 +775,16 @@ func (session *liveSession) applyServerData(data *externalproviderpb.ChannelData
 
 func (session *liveSession) applyServerHalfClose(halfClose *externalproviderpb.HalfCloseChannel) error {
 	session.stateMu.Lock()
+	channel := session.channels[halfClose.GetChannelId()]
+	if channel != nil && channel.phase == executionChannelTerminal && channel.localReset {
+		if channel.peerHalfClose {
+			session.stateMu.Unlock()
+			return protocolViolation("server repeated crossed HalfClose")
+		}
+		channel.peerHalfClose = true
+		session.stateMu.Unlock()
+		return nil
+	}
 	channel, err := session.acceptedServerChannelLocked(halfClose.GetChannelId())
 	if err != nil {
 		session.stateMu.Unlock()
@@ -739,12 +810,24 @@ func (session *liveSession) applyServerReset(reset *externalproviderpb.ResetChan
 		return protocolViolation("server Reset is invalid")
 	}
 	session.stateMu.Lock()
+	channel := session.channels[reset.GetChannelId()]
+	if channel != nil && channel.phase == executionChannelTerminal &&
+		(channel.localReset || (channel.localHalfClose && channel.peerHalfClose)) {
+		if channel.peerResetSeen {
+			session.stateMu.Unlock()
+			return protocolViolation("server repeated crossed Reset")
+		}
+		channel.peerResetSeen = true
+		session.stateMu.Unlock()
+		return nil
+	}
 	channel, err := session.acceptedServerChannelLocked(reset.GetChannelId())
 	if err != nil {
 		session.stateMu.Unlock()
 		return err
 	}
 	connection := channel.connection
+	channel.peerResetSeen = true
 	session.terminalizeLocked(channel, ErrExecutionReset)
 	session.stateMu.Unlock()
 	connection.fail(ErrExecutionReset)
@@ -762,8 +845,8 @@ func (session *liveSession) applyServerHeartbeat(heartbeat *externalproviderpb.H
 }
 
 func (session *liveSession) acceptedServerChannelLocked(channelID uint64) (*executionChannel, error) {
-	if channelID == 0 || channelID%2 != 0 {
-		return nil, protocolViolation("server channel ID parity is invalid")
+	if channelID == 0 {
+		return nil, protocolViolation("server frame channel ID is invalid")
 	}
 	channel := session.channels[channelID]
 	if channel == nil || channel.phase != executionChannelAccepted || channel.connection == nil {
@@ -897,7 +980,7 @@ func (session *liveSession) receiveError(err error) error {
 		return context.Canceled
 	}
 	if errors.Is(err, io.EOF) {
-		return fmt.Errorf("managed Substrate Connect stream ended")
+		return fmt.Errorf("%w: managed Substrate Connect stream ended", ErrSessionTransient)
 	}
 	return sanitizedConnectError(err)
 }
@@ -912,7 +995,16 @@ func sanitizedConnectError(err error) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return context.DeadlineExceeded
 	}
-	return fmt.Errorf("managed Substrate Connect failed with gRPC status %s", status.Code(err))
+	code := status.Code(err)
+	sanitized := fmt.Errorf("managed Substrate Connect failed with gRPC status %s", code)
+	switch code {
+	case codes.Aborted:
+		return fmt.Errorf("%w: %v", ErrSessionReplaced, sanitized)
+	case codes.Unknown, codes.DeadlineExceeded, codes.ResourceExhausted, codes.Internal, codes.Unavailable, codes.Unauthenticated:
+		return fmt.Errorf("%w: %v", ErrSessionTransient, sanitized)
+	default:
+		return sanitized
+	}
 }
 
 func protocolViolation(detail string) error {
@@ -1011,6 +1103,7 @@ func (session *liveSession) reset(ctx context.Context, connection *executionConn
 		connection.fail(net.ErrClosed)
 		return net.ErrClosed
 	}
+	channel.localReset = true
 	session.terminalizeLocked(channel, net.ErrClosed)
 	session.stateMu.Unlock()
 	connection.fail(net.ErrClosed)

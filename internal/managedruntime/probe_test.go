@@ -12,16 +12,20 @@ import (
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedtransport"
 )
 
-func TestLoopbackHTTPProbeAuthenticatesBeforeHTTPAndRequiresExactHeader(t *testing.T) {
-	expectation := ReadinessExpectation{Token: strings.Repeat("a", 64)}
+func TestLoopbackHTTPProbeSeparatesTransportPreambleFromReadinessResponse(t *testing.T) {
+	expectation := ReadinessExpectation{
+		ReadinessToken:    strings.Repeat("a", 64),
+		TransportToken:    strings.Repeat("b", 64),
+		TransportProtocol: managedtransport.ProtocolV2,
+	}
 	var handled atomic.Int32
-	serverURL := startAuthenticatedHTTPServer(t, expectation.Token, http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+	serverURL := startMutuallyAuthenticatedHTTPServer(t, expectation.TransportToken, http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		handled.Add(1)
 		if request.URL.Path != readinessPath {
 			http.NotFound(response, request)
 			return
 		}
-		response.Header().Set(readinessTokenHeader, expectation.Token)
+		response.Header().Set(readinessTokenHeader, expectation.ReadinessToken)
 		response.WriteHeader(http.StatusNoContent)
 	}))
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -56,7 +60,9 @@ func TestLoopbackHTTPProbeDoesNotFollowRedirects(t *testing.T) {
 	}))
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	if err := NewLoopbackHTTPProbe().Wait(ctx, ReadinessExpectation{Endpoint: serverURL + readinessPath, Token: token}); err == nil {
+	if err := NewLoopbackHTTPProbe().Wait(ctx, ReadinessExpectation{
+		Endpoint: serverURL + readinessPath, ReadinessToken: token, TransportToken: token,
+	}); err == nil {
 		t.Fatal("Wait() followed a readiness redirect")
 	}
 }
@@ -69,7 +75,9 @@ func TestLoopbackHTTPProbeRejectsAStaleSuccessfulEndpointWithoutNonce(t *testing
 	}))
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	err := NewLoopbackHTTPProbe().Wait(ctx, ReadinessExpectation{Endpoint: serverURL + readinessPath, Token: token})
+	err := NewLoopbackHTTPProbe().Wait(ctx, ReadinessExpectation{
+		Endpoint: serverURL + readinessPath, ReadinessToken: token, TransportToken: token,
+	})
 	if err == nil {
 		t.Fatal("Wait() accepted a stale service that did not know the launch nonce")
 	}
@@ -80,10 +88,38 @@ func TestLoopbackHTTPProbeRejectsNilDialResultWithoutPanicking(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	if err := probe.Wait(ctx, ReadinessExpectation{
-		Endpoint: "http://127.0.0.1:8081" + readinessPath,
-		Token:    strings.Repeat("a", 64),
+		Endpoint:       "http://127.0.0.1:8081" + readinessPath,
+		ReadinessToken: strings.Repeat("a", 64),
+		TransportToken: strings.Repeat("a", 64),
 	}); err == nil {
 		t.Fatal("Wait() accepted a nil dial result")
+	}
+}
+
+func TestLoopbackHTTPProbeRejectsMissingDomainTokenBeforeDial(t *testing.T) {
+	valid := strings.Repeat("a", 64)
+	tests := []struct {
+		name        string
+		expectation ReadinessExpectation
+	}{
+		{name: "readiness", expectation: ReadinessExpectation{TransportToken: valid}},
+		{name: "transport", expectation: ReadinessExpectation{ReadinessToken: valid}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var dials atomic.Int32
+			probe := &LoopbackHTTPProbe{dialContext: func(context.Context, string, string) (net.Conn, error) {
+				dials.Add(1)
+				return nil, nil
+			}}
+			test.expectation.Endpoint = "http://127.0.0.1:8081" + readinessPath
+			if err := probe.Wait(t.Context(), test.expectation); err == nil {
+				t.Fatalf("Wait() accepted a missing %s token", test.name)
+			}
+			if dials.Load() != 0 {
+				t.Fatalf("missing %s token performed %d dials", test.name, dials.Load())
+			}
+		})
 	}
 }
 
@@ -108,6 +144,23 @@ func startAuthenticatedHTTPServer(t *testing.T, token string, handler http.Handl
 		t.Fatal(err)
 	}
 	listener, err := managedtransport.WrapListener(raw, token)
+	if err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: time.Second}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+	return "http://" + raw.Addr().String()
+}
+
+func startMutuallyAuthenticatedHTTPServer(t *testing.T, token string, handler http.Handler) string {
+	t.Helper()
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := managedtransport.WrapListenerV2(raw, token)
 	if err != nil {
 		_ = raw.Close()
 		t.Fatal(err)

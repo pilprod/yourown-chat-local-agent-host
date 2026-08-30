@@ -53,7 +53,7 @@ const (
 	e2eSlotID               = "codex-native-0000"
 	e2ePolicyDigest         = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	e2eGeneration           = uint64(41)
-	e2eProviderResponse     = "fake managed codex response"
+	e2eProviderResponse     = "fake managed provider response"
 )
 
 var e2eProviderSecretNames = []string{
@@ -77,6 +77,9 @@ var e2eProviderSecretNames = []string{
 func TestMain(m *testing.M) {
 	if filepath.Base(os.Args[0]) == "fake-codex" {
 		os.Exit(runFakeCodex(os.Args[1:]))
+	}
+	if filepath.Base(os.Args[0]) == "fake-claude" {
+		os.Exit(runFakeClaude(os.Args[1:]))
 	}
 	if len(os.Args) >= 4 && slices.Equal(os.Args[1:4], []string{"managed", "runtime", "serve"}) {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -138,6 +141,45 @@ func runFakeCodex(arguments []string) int {
 	return 0
 }
 
+func runFakeClaude(arguments []string) int {
+	auditPath := filepath.Join(filepath.Dir(os.Args[0]), "fake-claude.audit")
+	fail := func(reason string) int {
+		_ = os.WriteFile(auditPath, []byte("error:"+reason+"\n"), 0o600)
+		return 92
+	}
+	for _, name := range e2eProviderSecretNames {
+		if _, present := os.LookupEnv(name); present {
+			return fail("forbidden-environment-" + name)
+		}
+	}
+	providerHome := os.Getenv("CLAUDE_CONFIG_DIR")
+	if providerHome == "" || !filepath.IsAbs(providerHome) || providerHome == os.Getenv("HOME") {
+		return fail("provider-home")
+	}
+	if os.Getenv("CLAUDE_BIN") != os.Args[0] {
+		return fail("provider-executable")
+	}
+	if !containsArgumentPair(arguments, "--model", "claude-test") ||
+		!containsArgumentPair(arguments, "--permission-mode", "dontAsk") ||
+		!containsArgumentPair(arguments, "--output-format", "json") {
+		return fail("execution-profile")
+	}
+	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+		return fail("stdin")
+	}
+	if err := os.WriteFile(auditPath, []byte("provider-environment-sanitized\n"), 0o600); err != nil {
+		return 92
+	}
+	response, err := json.Marshal(map[string]any{
+		"result": e2eProviderResponse, "session_id": "22222222-2222-4222-8222-222222222222", "is_error": false,
+	})
+	if err != nil {
+		return fail("response")
+	}
+	_, _ = os.Stdout.Write(append(response, '\n'))
+	return 0
+}
+
 func containsArgumentPair(arguments []string, name, value string) bool {
 	for index := 0; index+1 < len(arguments); index++ {
 		if arguments[index] == name && arguments[index+1] == value {
@@ -156,7 +198,37 @@ func argumentValue(arguments []string, name string) string {
 	return ""
 }
 
+// TestManagedNativeEndToEndThroughExternalProviderBroker exercises the
+// client-local-v2 child runtime. The kagent-codex-v1 and kagent-claude-v1
+// adapter ABIs have separate opt-in cross-repository conformance tests.
 func TestManagedNativeEndToEndThroughExternalProviderBroker(t *testing.T) {
+	tests := []struct {
+		name               string
+		runtime            string
+		providerExecutable string
+		configJSON         string
+	}{
+		{
+			name: "Codex", runtime: "codex", providerExecutable: "fake-codex",
+			configJSON: `{"version":"v2","runtime":"codex","root":{"templateName":"agent-one","instruction":"Stay scoped.","model":{"provider":"OpenAI","name":"gpt-test","reasoningEffort":"medium"}}}`,
+		},
+		{
+			name: "Claude", runtime: "claude", providerExecutable: "fake-claude",
+			configJSON: `{"version":"v2","runtime":"claude","root":{"templateName":"agent-one","instruction":"Stay scoped.","model":{"provider":"Anthropic","name":"claude-test"}}}`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			runManagedNativeEndToEnd(t, test.runtime, test.providerExecutable, []byte(test.configJSON))
+		})
+	}
+}
+
+func runManagedNativeEndToEnd(t *testing.T, runtimeName, providerExecutableName string, configJSON []byte) {
+	t.Helper()
+	for _, name := range e2eProviderSecretNames {
+		t.Setenv(name, "ambient-sentinel-must-not-reach-provider-"+name)
+	}
 	testRoot, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -170,7 +242,7 @@ func TestManagedNativeEndToEndThroughExternalProviderBroker(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtimeExecutable := filepath.Join(binDirectory, "client-local-runtime")
-	providerExecutable := filepath.Join(binDirectory, "fake-codex")
+	providerExecutable := filepath.Join(binDirectory, providerExecutableName)
 	copyExecutable(t, testExecutable, runtimeExecutable)
 	copyExecutable(t, testExecutable, providerExecutable)
 
@@ -192,7 +264,6 @@ func TestManagedNativeEndToEndThroughExternalProviderBroker(t *testing.T) {
 
 	readinessPort := reserveLoopbackPort(t)
 	cardJSON := managedE2EAgentCard(t)
-	configJSON := []byte(`{"version":"v2","runtime":"codex","root":{"templateName":"agent-one","instruction":"Stay scoped.","model":{"provider":"OpenAI","name":"gpt-test","reasoningEffort":"medium"}}}`)
 	runRequest := managedE2ERunRequest(configJSON, cardJSON)
 	broker, endpoint, caBundle, stopBroker := startManagedE2EBroker(t, runRequest)
 	t.Cleanup(stopBroker)
@@ -205,14 +276,14 @@ func TestManagedNativeEndToEndThroughExternalProviderBroker(t *testing.T) {
 	writeOwnerJSON(t, configPath, map[string]any{
 		"version": "v3",
 		"capacities": []any{map[string]any{
-			"id": "codex-native", "runtime": "codex", "launcher": "native",
+			"id": "codex-native", "runtime": runtimeName, "launcher": "native",
 			"slotProfileId": "codex-native", "slots": 1, "root": capacityRoot,
 		}},
 	})
 	writeOwnerJSON(t, policyPath, map[string]any{
 		"version": "v1",
 		"capacities": []any{map[string]any{
-			"id": "codex-native", "launcher": "native",
+			"id": "codex-native", "launcher": "native", "runtimeContract": "client-local-v2",
 			"image":        "registry.example.test/codex@sha256:" + strings.Repeat("2", 64),
 			"providerHome": providerRoot, "stopTimeoutSeconds": 5,
 			"native": map[string]any{
@@ -264,10 +335,10 @@ func TestManagedNativeEndToEndThroughExternalProviderBroker(t *testing.T) {
 		t.Fatal("timed out waiting for managed native Broker workflow")
 	}
 
-	audit, err := os.ReadFile(filepath.Join(binDirectory, "fake-codex.audit"))
+	audit, err := os.ReadFile(filepath.Join(binDirectory, providerExecutableName+".audit"))
 	if err != nil || string(audit) != "provider-environment-sanitized\n" {
 		cancelConnect()
-		t.Fatalf("fake Codex provider audit = %q, %v", audit, err)
+		t.Fatalf("fake %s provider audit = %q, %v", runtimeName, audit, err)
 	}
 	configured, plan, policy := loadManagedE2EInputs(t, configPath, policyPath)
 	if _, _, err := openIsolatedRegistrationStore(stateRoot, plan, policy); !errors.Is(err, managed.ErrRegistrationBusy) {
@@ -565,7 +636,7 @@ func (broker *managedE2EBroker) Connect(stream grpc.BidiStreamingServer[external
 	}
 	hello := helloFrame.GetHello()
 	if helloFrame.GetSessionGeneration() != 0 || hello == nil || hello.GetRegistrationUid() != e2eRegistrationUID ||
-		hello.GetProtocolVersion() != 2 || hello.GetSlotPolicyDigest() != e2ePolicyDigest || len(hello.GetSlots()) != 1 ||
+		hello.GetProtocolVersion() != 3 || hello.GetSlotPolicyDigest() != e2ePolicyDigest || len(hello.GetSlots()) != 1 ||
 		hello.GetSlots()[0].GetSlotId() != e2eSlotID || hello.GetSlots()[0].GetProfileId() != "codex-native" {
 		err := status.Error(codes.InvalidArgument, "invalid Connect hello")
 		broker.workflowDone <- err

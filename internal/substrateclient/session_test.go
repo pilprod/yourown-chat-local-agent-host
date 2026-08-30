@@ -474,7 +474,7 @@ func TestRunSessionBindingFactoryUsesReadyGenerationAndCleansAfterChannels(t *te
 	acceptorDone := make(chan struct{})
 	shutdownCalled := make(chan struct{})
 	var acceptorOnce sync.Once
-	factory := func(factoryContext context.Context, generation uint64) (SessionBinding, error) {
+	factory := func(factoryContext context.Context, generation uint64, _ ActorEgressDialer) (SessionBinding, error) {
 		if generation != 77 {
 			return SessionBinding{}, fmt.Errorf("factory generation = %d", generation)
 		}
@@ -551,7 +551,7 @@ func TestRunSessionBindingFactoryValidatesAndAlwaysCleans(t *testing.T) {
 			defer cleanup()
 			grant, advertisement := newSessionInputs(t, "slot-a")
 			shutdowns := 0
-			factory := func(context.Context, uint64) (SessionBinding, error) {
+			factory := func(context.Context, uint64, ActorEgressDialer) (SessionBinding, error) {
 				return SessionBinding{
 					Acceptors: SessionAcceptors{},
 					Shutdown: func(context.Context) error {
@@ -721,8 +721,8 @@ func TestRunSessionRejectsChannelIDReuse(t *testing.T) {
 	}
 }
 
-func TestRunSessionResetsOnlyBackpressuredExecutionChannel(t *testing.T) {
-	resetSeen := make(chan struct{})
+func TestRunSessionBackpressureResetToleratesCrossedServerTerminalFrames(t *testing.T) {
+	verified := make(chan struct{})
 	rpc, scriptResults, cleanup := startScriptedBroker(t, func(stream grpc.BidiStreamingServer[externalproviderpb.ClientFrame, externalproviderpb.ServerFrame]) error {
 		if _, err := receiveHello(stream); err != nil {
 			return err
@@ -755,7 +755,31 @@ func TestRunSessionResetsOnlyBackpressuredExecutionChannel(t *testing.T) {
 		if reset.GetSessionGeneration() != 11 || reset.GetReset_().GetChannelId() != 2 || reset.GetReset_().GetGrpcCode() != uint32(codes.ResourceExhausted) {
 			return fmt.Errorf("backpressure reset was invalid")
 		}
-		close(resetSeen)
+		for _, frame := range []*externalproviderpb.ServerFrame{
+			{
+				SessionGeneration: 11,
+				Frame:             &externalproviderpb.ServerFrame_HalfClose{HalfClose: &externalproviderpb.HalfCloseChannel{ChannelId: 2}},
+			},
+			{
+				SessionGeneration: 11,
+				Frame: &externalproviderpb.ServerFrame_Reset_{Reset_: &externalproviderpb.ResetChannel{
+					ChannelId: 2, GrpcCode: uint32(codes.ResourceExhausted), Reason: "crossed backpressure reset",
+				}},
+			},
+			{
+				SessionGeneration: 11,
+				Frame:             &externalproviderpb.ServerFrame_Heartbeat{Heartbeat: &externalproviderpb.Heartbeat{Nonce: 76}},
+			},
+		} {
+			if err := stream.Send(frame); err != nil {
+				return err
+			}
+		}
+		heartbeat, err := stream.Recv()
+		if err != nil || heartbeat.GetHeartbeat().GetNonce() != 76 || !heartbeat.GetHeartbeat().GetAcknowledgement() {
+			return fmt.Errorf("session did not survive crossed backpressure terminal frames: %v", err)
+		}
+		close(verified)
 		<-stream.Context().Done()
 		return nil
 	})
@@ -766,7 +790,163 @@ func TestRunSessionResetsOnlyBackpressuredExecutionChannel(t *testing.T) {
 	go func() {
 		result <- RunSession(ctx, rpc, testRegistration, grant, advertisement, blockingAcceptors("slot-a"))
 	}()
-	waitTestResult(t, resetSeen)
+	waitTestResult(t, verified)
+	cancel()
+	if err := waitTestResult(t, result); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunSession() error = %v, want context.Canceled", err)
+	}
+	if err := waitTestResult(t, scriptResults); err != nil {
+		t.Fatalf("broker script error = %v", err)
+	}
+}
+
+func TestRunSessionAcceptsCrossedServerTerminalFramesAfterLocalReset(t *testing.T) {
+	verified := make(chan struct{})
+	rpc, scriptResults, cleanup := startScriptedBroker(t, func(stream grpc.BidiStreamingServer[externalproviderpb.ClientFrame, externalproviderpb.ServerFrame]) error {
+		if _, err := receiveHello(stream); err != nil {
+			return err
+		}
+		const generation = 12
+		if err := sendReady(stream, generation, 1, 1024); err != nil {
+			return err
+		}
+		if err := sendServerOpen(stream, generation, 2, externalproviderpb.ChannelKind_CHANNEL_KIND_EXECUTION_GRPC, "slot-a"); err != nil {
+			return err
+		}
+		if ack, err := stream.Recv(); err != nil || !ack.GetOpenAck().GetAccepted() {
+			return fmt.Errorf("execution open was not accepted: %v", err)
+		}
+		reset, err := stream.Recv()
+		if err != nil || reset.GetReset_().GetChannelId() != 2 || reset.GetReset_().GetGrpcCode() != uint32(codes.Canceled) {
+			return fmt.Errorf("local execution reset was invalid: %v", err)
+		}
+		for _, frame := range []*externalproviderpb.ServerFrame{
+			{
+				SessionGeneration: generation,
+				Frame: &externalproviderpb.ServerFrame_Data{Data: &externalproviderpb.ChannelData{
+					ChannelId: 2, Data: []byte("crossed server data"),
+				}},
+			},
+			{
+				SessionGeneration: generation,
+				Frame:             &externalproviderpb.ServerFrame_HalfClose{HalfClose: &externalproviderpb.HalfCloseChannel{ChannelId: 2}},
+			},
+			{
+				SessionGeneration: generation,
+				Frame: &externalproviderpb.ServerFrame_Reset_{Reset_: &externalproviderpb.ResetChannel{
+					ChannelId: 2, GrpcCode: uint32(codes.Canceled), Reason: "crossed server reset",
+				}},
+			},
+			{
+				SessionGeneration: generation,
+				Frame:             &externalproviderpb.ServerFrame_Heartbeat{Heartbeat: &externalproviderpb.Heartbeat{Nonce: 77}},
+			},
+		} {
+			if err := stream.Send(frame); err != nil {
+				return err
+			}
+		}
+		heartbeat, err := stream.Recv()
+		if err != nil || heartbeat.GetHeartbeat().GetNonce() != 77 || !heartbeat.GetHeartbeat().GetAcknowledgement() {
+			return fmt.Errorf("session did not survive crossed terminal frames: %v", err)
+		}
+		close(verified)
+		<-stream.Context().Done()
+		return nil
+	})
+	defer cleanup()
+
+	grant, advertisement := newSessionInputs(t, "slot-a")
+	acceptors := map[string]ExecutionAcceptor{"slot-a": func(_ context.Context, connection net.Conn) error {
+		return connection.Close()
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		result <- RunSession(ctx, rpc, testRegistration, grant, advertisement, acceptors)
+	}()
+	waitTestResult(t, verified)
+	cancel()
+	if err := waitTestResult(t, result); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunSession() error = %v, want context.Canceled", err)
+	}
+	if err := waitTestResult(t, scriptResults); err != nil {
+		t.Fatalf("broker script error = %v", err)
+	}
+}
+
+func TestRunSessionAcceptsServerResetCrossingCompletedHalfCloses(t *testing.T) {
+	verified := make(chan struct{})
+	clientObservedHalfClose := make(chan struct{})
+	rpc, scriptResults, cleanup := startScriptedBroker(t, func(stream grpc.BidiStreamingServer[externalproviderpb.ClientFrame, externalproviderpb.ServerFrame]) error {
+		if _, err := receiveHello(stream); err != nil {
+			return err
+		}
+		const generation = 14
+		if err := sendReady(stream, generation, 1, 1024); err != nil {
+			return err
+		}
+		if err := sendServerOpen(stream, generation, 2, externalproviderpb.ChannelKind_CHANNEL_KIND_EXECUTION_GRPC, "slot-a"); err != nil {
+			return err
+		}
+		if ack, err := stream.Recv(); err != nil || !ack.GetOpenAck().GetAccepted() {
+			return fmt.Errorf("execution open was not accepted: %v", err)
+		}
+		halfClose, err := stream.Recv()
+		if err != nil || halfClose.GetHalfClose().GetChannelId() != 2 {
+			return fmt.Errorf("client HalfClose was invalid: %v", err)
+		}
+		if err := stream.Send(&externalproviderpb.ServerFrame{
+			SessionGeneration: generation,
+			Frame:             &externalproviderpb.ServerFrame_HalfClose{HalfClose: &externalproviderpb.HalfCloseChannel{ChannelId: 2}},
+		}); err != nil {
+			return err
+		}
+		<-clientObservedHalfClose
+		for _, frame := range []*externalproviderpb.ServerFrame{
+			{
+				SessionGeneration: generation,
+				Frame: &externalproviderpb.ServerFrame_Reset_{Reset_: &externalproviderpb.ResetChannel{
+					ChannelId: 2, GrpcCode: uint32(codes.Canceled), Reason: "crossed completed half-closes",
+				}},
+			},
+			{
+				SessionGeneration: generation,
+				Frame:             &externalproviderpb.ServerFrame_Heartbeat{Heartbeat: &externalproviderpb.Heartbeat{Nonce: 78}},
+			},
+		} {
+			if err := stream.Send(frame); err != nil {
+				return err
+			}
+		}
+		heartbeat, err := stream.Recv()
+		if err != nil || heartbeat.GetHeartbeat().GetNonce() != 78 || !heartbeat.GetHeartbeat().GetAcknowledgement() {
+			return fmt.Errorf("session did not survive Reset crossing completed HalfCloses: %v", err)
+		}
+		close(verified)
+		<-stream.Context().Done()
+		return nil
+	})
+	defer cleanup()
+
+	grant, advertisement := newSessionInputs(t, "slot-a")
+	acceptors := map[string]ExecutionAcceptor{"slot-a": func(_ context.Context, connection net.Conn) error {
+		if err := connection.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+			return err
+		}
+		buffer := make([]byte, 1)
+		if _, err := connection.Read(buffer); !errors.Is(err, io.EOF) {
+			return fmt.Errorf("Read after server HalfClose = %v, want EOF", err)
+		}
+		close(clientObservedHalfClose)
+		return nil
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		result <- RunSession(ctx, rpc, testRegistration, grant, advertisement, acceptors)
+	}()
+	waitTestResult(t, verified)
 	cancel()
 	if err := waitTestResult(t, result); !errors.Is(err, context.Canceled) {
 		t.Fatalf("RunSession() error = %v, want context.Canceled", err)
@@ -850,6 +1030,32 @@ func TestExecutionResetAndRPCFailuresDiscardPeerText(t *testing.T) {
 			t.Fatalf("RunSession() error was not sanitized: %v", err)
 		}
 	})
+}
+
+func TestSanitizedConnectErrorClassifiesReconnectAndReplacementWithoutPeerDetail(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		code      codes.Code
+		transient bool
+		replaced  bool
+	}{
+		{name: "unavailable", code: codes.Unavailable, transient: true},
+		{name: "resource exhausted", code: codes.ResourceExhausted, transient: true},
+		{name: "consumed session token", code: codes.Unauthenticated, transient: true},
+		{name: "newer generation", code: codes.Aborted, replaced: true},
+		{name: "permission denied", code: codes.PermissionDenied},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const peerDetail = "peer-secret-reconnect-detail"
+			err := sanitizedConnectError(status.Error(test.code, peerDetail))
+			if errors.Is(err, ErrSessionTransient) != test.transient || errors.Is(err, ErrSessionReplaced) != test.replaced {
+				t.Fatalf("sanitizedConnectError() = %v", err)
+			}
+			if strings.Contains(err.Error(), peerDetail) {
+				t.Fatalf("sanitizedConnectError() leaked peer detail: %v", err)
+			}
+		})
+	}
 }
 
 func TestRunSessionCancelsAcceptorContextWhenChannelResets(t *testing.T) {

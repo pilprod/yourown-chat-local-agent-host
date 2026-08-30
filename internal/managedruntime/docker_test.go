@@ -366,7 +366,7 @@ func TestDockerControllerUsesPinnedImageExactResourcesAndMountedInput(t *testing
 			}
 		}
 	}
-	if calls := probe.calls(); len(calls) != 2 || calls[0].Endpoint != "http://127.0.0.1:49153/readyz" || calls[0].Token != readinessToken || calls[1] != calls[0] {
+	if calls := probe.calls(); len(calls) != 2 || calls[0].Endpoint != "http://127.0.0.1:49153/readyz" || calls[0].ReadinessToken != readinessToken || calls[0].TransportToken != readinessToken || calls[1] != calls[0] {
 		t.Fatalf("Docker readiness calls = %#v", calls)
 	}
 

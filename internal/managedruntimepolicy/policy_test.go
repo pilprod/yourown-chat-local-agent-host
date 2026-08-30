@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managed"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimecontract"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
 )
@@ -29,6 +30,7 @@ type policyDocument struct {
 type capacityDocument struct {
 	ID                 string          `json:"id"`
 	Launcher           string          `json:"launcher"`
+	RuntimeContract    string          `json:"runtimeContract,omitempty"`
 	Image              string          `json:"image"`
 	ProviderHome       string          `json:"providerHome"`
 	StopTimeoutSeconds uint32          `json:"stopTimeoutSeconds"`
@@ -36,11 +38,42 @@ type capacityDocument struct {
 	Docker             *dockerDocument `json:"docker,omitempty"`
 }
 
+func TestDecodeAndBindKagentCodexOwnerContract(t *testing.T) {
+	document := testDocument(t)
+	// Remove the unrelated Docker capacity so the test plan remains native-only.
+	document.Capacities = document.Capacities[1:]
+	document.Capacities[0].RuntimeContract = string(managedruntimecontract.KagentCodexV1)
+	document.Capacities[0].Native.RuntimeExecutable = "/opt/kagent/kagent-codex"
+	document.Capacities[0].Native.FixedArgs = []string{}
+	document.Capacities[0].Native.HostFilesystemAccess = HostFilesystemAccessRead
+	policy := decodeDocument(t, document)
+	plan := buildPlan(t, filepath.Join(t.TempDir(), "managed"), 1)
+	plan.Capacities = 1
+	plan.Slots = plan.Slots[1:]
+	plan.Slots[0].ID = "codex-0000"
+	plan.Slots[0].Ordinal = 0
+
+	bound, err := Bind(policy, plan)
+	if err != nil {
+		t.Fatalf("Bind() error = %v", err)
+	}
+	if len(bound.Slots) != 1 || bound.Slots[0].RuntimeContract != managedruntimecontract.KagentCodexV1 ||
+		bound.Slots[0].Native.RuntimeExecutable != "/opt/kagent/kagent-codex" || len(bound.Slots[0].Native.FixedArgs) != 0 {
+		t.Fatalf("kagent Codex owner contract = %#v", bound.Slots)
+	}
+
+	plan.Slots[0].Runtime = materialize.ProviderClaude
+	if _, err := Bind(policy, plan); err == nil || !strings.Contains(err.Error(), "non-Codex") {
+		t.Fatalf("Bind(non-Codex) error = %v", err)
+	}
+}
+
 type nativeDocument struct {
-	RuntimeExecutable  string   `json:"runtimeExecutable"`
-	ProviderExecutable string   `json:"providerExecutable"`
-	FixedArgs          []string `json:"fixedArgs"`
-	ReadinessPortBase  uint16   `json:"readinessPortBase"`
+	RuntimeExecutable    string   `json:"runtimeExecutable"`
+	ProviderExecutable   string   `json:"providerExecutable"`
+	FixedArgs            []string `json:"fixedArgs"`
+	ReadinessPortBase    uint16   `json:"readinessPortBase"`
+	HostFilesystemAccess string   `json:"hostFilesystemAccess,omitempty"`
 }
 
 type dockerDocument struct {
@@ -123,6 +156,10 @@ func TestDecodeRejectsInvalidOwnerAuthority(t *testing.T) {
 		}, want: "providerHome roots must be non-overlapping"},
 		{name: "zero stop timeout", mutate: func(document *policyDocument) { document.Capacities[0].StopTimeoutSeconds = 0 }, want: "stopTimeoutSeconds"},
 		{name: "long stop timeout", mutate: func(document *policyDocument) { document.Capacities[0].StopTimeoutSeconds = 301 }, want: "stopTimeoutSeconds"},
+		{name: "unknown runtime contract", mutate: func(document *policyDocument) { document.Capacities[1].RuntimeContract = "cluster-selected" }, want: "contract"},
+		{name: "kagent fixed argv", mutate: func(document *policyDocument) {
+			document.Capacities[1].RuntimeContract = string(managedruntimecontract.KagentCodexV1)
+		}, want: "fixedArgs must be empty"},
 		{name: "relative runtime executable", mutate: func(document *policyDocument) { document.Capacities[1].Native.RuntimeExecutable = "client-local" }, want: "runtimeExecutable"},
 		{name: "relative provider executable", mutate: func(document *policyDocument) { document.Capacities[1].Native.ProviderExecutable = "codex" }, want: "providerExecutable"},
 		{name: "null fixed args", mutate: func(document *policyDocument) { document.Capacities[1].Native.FixedArgs = nil }, want: "fixedArgs must be an array"},

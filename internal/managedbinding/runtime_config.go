@@ -6,7 +6,9 @@ import (
 
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managed"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntime"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimecontract"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimepolicy"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
 )
 
@@ -33,16 +35,30 @@ func NewRuntimeConfigBinder(policy managedruntimepolicy.Policy, plan managed.Pla
 		if slot.Launcher != runner.ModeNative || slot.Native == nil || slot.Docker != nil {
 			return nil, fmt.Errorf("managed native runtime policy variant is incomplete")
 		}
-		if !isNativeRuntimeChildCommand(slot.Native.FixedArgs) {
-			return nil, fmt.Errorf("managed native runtime executable must use the fixed client-local child command")
+		switch slot.RuntimeContract {
+		case managedruntimecontract.ClientLocalV2:
+			if !isNativeRuntimeChildCommand(slot.Native.FixedArgs) {
+				return nil, fmt.Errorf("managed native runtime executable must use the fixed client-local child command")
+			}
+		case managedruntimecontract.KagentCodexV1, managedruntimecontract.KagentClaudeV1:
+			want := materialize.ProviderCodex
+			if slot.RuntimeContract == managedruntimecontract.KagentClaudeV1 {
+				want = materialize.ProviderClaude
+			}
+			if slot.Runtime != want || len(slot.Native.FixedArgs) != 0 {
+				return nil, fmt.Errorf("managed kagent external runtime contract is incomplete")
+			}
+		default:
+			return nil, fmt.Errorf("managed native runtime contract is unsupported")
 		}
 		cloned := slot
 		cloned.Native = &managedruntimepolicy.BoundNative{
-			RuntimeExecutable:  slot.Native.RuntimeExecutable,
-			ProviderExecutable: slot.Native.ProviderExecutable,
-			FixedArgs:          slices.Clone(slot.Native.FixedArgs),
-			ListenAddress:      slot.Native.ListenAddress,
-			ReadinessURL:       slot.Native.ReadinessURL,
+			RuntimeExecutable:    slot.Native.RuntimeExecutable,
+			ProviderExecutable:   slot.Native.ProviderExecutable,
+			FixedArgs:            slices.Clone(slot.Native.FixedArgs),
+			ListenAddress:        slot.Native.ListenAddress,
+			ReadinessURL:         slot.Native.ReadinessURL,
+			HostFilesystemAccess: slot.Native.HostFilesystemAccess,
 		}
 		slots[index] = cloned
 	}
@@ -53,14 +69,18 @@ func NewRuntimeConfigBinder(policy managedruntimepolicy.Policy, plan managed.Pla
 		}
 		configs := make([]managedruntime.Config, len(slots))
 		for index, slot := range slots {
-			arguments := append(slices.Clone(slot.Native.FixedArgs), "--listen", slot.Native.ListenAddress)
+			var arguments []string
+			if slot.RuntimeContract == managedruntimecontract.ClientLocalV2 {
+				arguments = append(slices.Clone(slot.Native.FixedArgs), "--listen", slot.Native.ListenAddress)
+			}
 			configs[index] = managedruntime.Config{
-				SlotID: slot.ID, Generation: generation, Runtime: slot.Runtime, Launcher: slot.Launcher,
+				SlotID: slot.ID, Generation: generation, Runtime: slot.Runtime, RuntimeContract: slot.RuntimeContract, Launcher: slot.Launcher,
 				SlotDirectory: slot.SlotDirectory, Workspace: slot.WorkspaceDirectory,
 				Native: managedruntime.NativeConfig{
 					Image: slot.Image, Executable: slot.Native.RuntimeExecutable,
 					ProviderExecutable: slot.Native.ProviderExecutable, ProviderHome: slot.ProviderHome,
 					Arguments: arguments, ReadinessURL: slot.Native.ReadinessURL, StopTimeout: slot.StopTimeout,
+					HostFilesystemAccess: slot.Native.HostFilesystemAccess,
 				},
 			}
 		}

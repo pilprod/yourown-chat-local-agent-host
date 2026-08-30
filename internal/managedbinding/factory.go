@@ -30,7 +30,7 @@ type ConfigBinder func(generation uint64) ([]managedruntime.Config, error)
 
 // ControllerFactory constructs one slot-local controller without starting a
 // runtime. It exists as a narrow test seam around managedruntime.NewSlotController.
-type ControllerFactory func(managedruntime.Config) (RuntimeController, error)
+type ControllerFactory func(managedruntime.Config, substrateclient.ActorEgressDialer) (RuntimeController, error)
 
 // NewFactory returns the post-Ready factory consumed by the Substrate session.
 // plan is cloned so later caller mutation cannot change advertised authority.
@@ -39,7 +39,7 @@ func NewFactory(plan managed.Plan, bind ConfigBinder, construct ControllerFactor
 		return nil, fmt.Errorf("managed slot binding dependencies are incomplete")
 	}
 	ownedPlan := managed.Plan{Capacities: plan.Capacities, Slots: append([]managed.Slot(nil), plan.Slots...)}
-	return func(ctx context.Context, generation uint64) (substrateclient.SessionBinding, error) {
+	return func(ctx context.Context, generation uint64, egress substrateclient.ActorEgressDialer) (substrateclient.SessionBinding, error) {
 		if ctx == nil || generation == 0 {
 			return substrateclient.SessionBinding{}, fmt.Errorf("managed slot binding generation is invalid")
 		}
@@ -69,12 +69,12 @@ func NewFactory(plan managed.Plan, bind ConfigBinder, construct ControllerFactor
 		}
 
 		for index, config := range configs {
-			controller, err := construct(config)
+			controller, err := construct(config, egress)
 			if err != nil || controller == nil {
 				return binding, fmt.Errorf("construct managed runtime controller for slot %d", index)
 			}
 			controllers = append(controllers, controller)
-			service, err := managedherder.NewService(config.Runtime, controller)
+			service, err := managedherder.NewServiceWithContract(config.Runtime, config.RuntimeContract, controller)
 			if err != nil {
 				return binding, fmt.Errorf("construct managed Herder service for slot %d", index)
 			}

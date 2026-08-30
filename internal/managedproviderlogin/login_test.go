@@ -17,7 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimecontract"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimepolicy"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedslotlock"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/runner"
 )
@@ -146,6 +148,355 @@ func TestLoginClaudeUsesDocumentedAuthCommandAndSeparateHome(t *testing.T) {
 	}
 	if len(executor.commands()) != 1 {
 		t.Fatal("rejected Claude device auth started a process")
+	}
+}
+
+func TestLoginResealsProviderHomeAndCreatesKagentMarkerAfterProviderSuccess(t *testing.T) {
+	tests := []struct {
+		name     string
+		provider materialize.Provider
+		contract managedruntimecontract.Contract
+		marker   string
+	}{
+		{name: "codex", provider: materialize.ProviderCodex, contract: managedruntimecontract.KagentCodexV1, marker: ".yourown-chat-managed-codex-home"},
+		{name: "claude", provider: materialize.ProviderClaude, contract: managedruntimecontract.KagentClaudeV1, marker: ".yourown-chat-managed-claude-home"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			request, executable := preparedRequest(t, test.provider)
+			request.BoundPlan.Slots[0].RuntimeContract = test.contract
+			providerHome := request.BoundPlan.Slots[0].ProviderHome
+			credentialSentinel := filepath.Join(providerHome, "credential-sentinel")
+			if err := os.WriteFile(credentialSentinel, []byte("provider-owned-state"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			executor := &recordingExecutor{lookPath: executable, process: completedProcess(nil)}
+			executor.onStart = func() {
+				if err := os.Chmod(providerHome, 0o755); err != nil {
+					t.Error(err)
+				}
+			}
+
+			if err := Login(context.Background(), request, Dependencies{Executor: executor, LookupEnv: mapLookup(nil)}); err != nil {
+				t.Fatal(err)
+			}
+			assertResealedProviderHome(t, providerHome, test.marker)
+			_, kill := executor.process.(*recordingProcess).calls()
+			if kill != 1 {
+				t.Fatalf("completed provider process-group kill calls = %d", kill)
+			}
+			contents, err := os.ReadFile(credentialSentinel)
+			if err != nil || string(contents) != "provider-owned-state" {
+				t.Fatalf("provider-owned state changed: %q, %v", contents, err)
+			}
+		})
+	}
+}
+
+func TestLoginRejectsProviderHomeMadeWorldWritableByProvider(t *testing.T) {
+	request, executable := preparedRequest(t, materialize.ProviderClaude)
+	request.BoundPlan.Slots[0].RuntimeContract = managedruntimecontract.KagentClaudeV1
+	providerHome := request.BoundPlan.Slots[0].ProviderHome
+	executor := &recordingExecutor{lookPath: executable, process: completedProcess(nil)}
+	executor.onStart = func() {
+		if err := os.Chmod(providerHome, 0o777); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { _ = os.Chmod(providerHome, 0o700) })
+
+	err := Login(context.Background(), request, Dependencies{Executor: executor, LookupEnv: mapLookup(nil)})
+	if !errors.Is(err, ErrLoginFailed) || !strings.Contains(err.Error(), "secure provider home") {
+		t.Fatalf("world-writable post-login provider home error = %v", err)
+	}
+	info, statErr := os.Stat(providerHome)
+	if statErr != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("unsafe provider home was not contained: %v, %v", info, statErr)
+	}
+	if _, markerErr := os.Lstat(filepath.Join(providerHome, ".yourown-chat-managed-claude-home")); !errors.Is(markerErr, os.ErrNotExist) {
+		t.Fatalf("tainted provider home received a success marker: %v", markerErr)
+	}
+}
+
+func TestLoginResealsProviderHomeAfterFailedProviderExit(t *testing.T) {
+	request, executable := preparedRequest(t, materialize.ProviderClaude)
+	request.BoundPlan.Slots[0].RuntimeContract = managedruntimecontract.KagentClaudeV1
+	providerHome := request.BoundPlan.Slots[0].ProviderHome
+	process := completedProcess(errors.New("provider failed"))
+	executor := &recordingExecutor{lookPath: executable, process: process, onStart: func() {
+		if err := os.Chmod(providerHome, 0o755); err != nil {
+			t.Error(err)
+		}
+	}}
+
+	err := Login(context.Background(), request, Dependencies{Executor: executor, LookupEnv: mapLookup(nil)})
+	if !errors.Is(err, ErrLoginFailed) {
+		t.Fatalf("failed provider exit error = %v", err)
+	}
+	assertResealedProviderHome(t, providerHome, ".yourown-chat-managed-claude-home")
+	_, kill := process.calls()
+	if kill != 1 {
+		t.Fatalf("failed provider process-group kill calls = %d", kill)
+	}
+}
+
+func TestLoginSkipsResealWhenCompletedProcessGroupCannotBeQuiesced(t *testing.T) {
+	request, executable := preparedRequest(t, materialize.ProviderClaude)
+	request.BoundPlan.Slots[0].RuntimeContract = managedruntimecontract.KagentClaudeV1
+	providerHome := request.BoundPlan.Slots[0].ProviderHome
+	process := completedProcess(nil)
+	process.killErr = errors.New("cannot kill descendants")
+	executor := &recordingExecutor{lookPath: executable, process: process, onStart: func() {
+		if err := os.Chmod(providerHome, 0o755); err != nil {
+			t.Error(err)
+		}
+	}}
+
+	err := Login(context.Background(), request, Dependencies{Executor: executor, LookupEnv: mapLookup(nil)})
+	if !errors.Is(err, ErrLoginFailed) || !strings.Contains(err.Error(), "process-group cleanup") {
+		t.Fatalf("unquiesced process group error = %v", err)
+	}
+	info, statErr := os.Stat(providerHome)
+	if statErr != nil || info.Mode().Perm() != 0o755 {
+		t.Fatalf("unquiesced provider home was mutated: %v, %v", info, statErr)
+	}
+	if _, markerErr := os.Lstat(filepath.Join(providerHome, ".yourown-chat-managed-claude-home")); !errors.Is(markerErr, os.ErrNotExist) {
+		t.Fatalf("unquiesced provider home received a marker: %v", markerErr)
+	}
+	assertSlotQuarantined(t, request)
+}
+
+func TestLoginSkipsResealWhenProcessGroupExitCannotBeProven(t *testing.T) {
+	request, executable := preparedRequest(t, materialize.ProviderClaude)
+	request.BoundPlan.Slots[0].RuntimeContract = managedruntimecontract.KagentClaudeV1
+	providerHome := request.BoundPlan.Slots[0].ProviderHome
+	process := completedProcess(nil)
+	process.waitGroupErr = errors.New("group remains visible")
+	executor := &recordingExecutor{lookPath: executable, process: process, onStart: func() {
+		if err := os.Chmod(providerHome, 0o755); err != nil {
+			t.Error(err)
+		}
+	}}
+
+	err := Login(context.Background(), request, Dependencies{Executor: executor, LookupEnv: mapLookup(nil)})
+	if !errors.Is(err, ErrLoginFailed) || !strings.Contains(err.Error(), "process-group cleanup") {
+		t.Fatalf("unproven process-group exit error = %v", err)
+	}
+	info, statErr := os.Stat(providerHome)
+	if statErr != nil || info.Mode().Perm() != 0o755 {
+		t.Fatalf("provider home was resealed before group exit was proven: %v, %v", info, statErr)
+	}
+	if _, markerErr := os.Lstat(filepath.Join(providerHome, ".yourown-chat-managed-claude-home")); !errors.Is(markerErr, os.ErrNotExist) {
+		t.Fatalf("unproven provider home received a marker: %v", markerErr)
+	}
+	assertSlotQuarantined(t, request)
+}
+
+func TestLoginRejectsProviderHomePathReplacement(t *testing.T) {
+	request, executable := preparedRequest(t, materialize.ProviderClaude)
+	request.BoundPlan.Slots[0].RuntimeContract = managedruntimecontract.KagentClaudeV1
+	providerHome := request.BoundPlan.Slots[0].ProviderHome
+	original := providerHome + "-original"
+	executor := &recordingExecutor{lookPath: executable, process: completedProcess(nil), onStart: func() {
+		if err := os.Rename(providerHome, original); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := os.Mkdir(providerHome, 0o700); err != nil {
+			t.Error(err)
+		}
+	}}
+
+	err := Login(context.Background(), request, Dependencies{Executor: executor, LookupEnv: mapLookup(nil)})
+	if !errors.Is(err, ErrLoginFailed) || !strings.Contains(err.Error(), "path identity") {
+		t.Fatalf("provider-home replacement error = %v", err)
+	}
+	if _, markerErr := os.Lstat(filepath.Join(providerHome, ".yourown-chat-managed-claude-home")); !errors.Is(markerErr, os.ErrNotExist) {
+		t.Fatalf("replacement provider home received a marker: %v", markerErr)
+	}
+}
+
+func TestLoginRejectsProviderHomeParentReplacement(t *testing.T) {
+	request, executable := preparedRequest(t, materialize.ProviderClaude)
+	request.BoundPlan.Slots[0].RuntimeContract = managedruntimecontract.KagentClaudeV1
+	providerHome := request.BoundPlan.Slots[0].ProviderHome
+	parent := filepath.Dir(providerHome)
+	originalParent := parent + "-original"
+	executor := &recordingExecutor{lookPath: executable, process: completedProcess(nil), onStart: func() {
+		if err := os.Rename(parent, originalParent); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := os.MkdirAll(providerHome, 0o700); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := os.Chmod(parent, 0o700); err != nil {
+			t.Error(err)
+		}
+		if err := os.Chmod(providerHome, 0o700); err != nil {
+			t.Error(err)
+		}
+	}}
+
+	err := Login(context.Background(), request, Dependencies{Executor: executor, LookupEnv: mapLookup(nil)})
+	if !errors.Is(err, ErrLoginFailed) || !strings.Contains(err.Error(), "path identity") {
+		t.Fatalf("provider-home parent replacement error = %v", err)
+	}
+}
+
+func TestLoginRejectsAndPreservesUnsafeExistingKagentMarker(t *testing.T) {
+	request, executable := preparedRequest(t, materialize.ProviderClaude)
+	request.BoundPlan.Slots[0].RuntimeContract = managedruntimecontract.KagentClaudeV1
+	providerHome := request.BoundPlan.Slots[0].ProviderHome
+	marker := filepath.Join(providerHome, ".yourown-chat-managed-claude-home")
+	if err := os.WriteFile(marker, []byte("not-an-ownership-marker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	executor := &recordingExecutor{lookPath: executable, process: completedProcess(nil)}
+	err := Login(context.Background(), request, Dependencies{Executor: executor, LookupEnv: mapLookup(nil)})
+	if !errors.Is(err, ErrLoginFailed) || !strings.Contains(err.Error(), "marker") {
+		t.Fatalf("unsafe marker error = %v", err)
+	}
+	contents, readErr := os.ReadFile(marker)
+	if readErr != nil || string(contents) != "not-an-ownership-marker" {
+		t.Fatalf("unsafe marker was replaced: %q, %v", contents, readErr)
+	}
+}
+
+func TestLoginRejectsAndPreservesSymlinkAndHardLinkedMarkers(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		setup func(*testing.T, string, string)
+	}{
+		{name: "symlink", setup: func(t *testing.T, home, marker string) {
+			target := filepath.Join(home, "marker-target")
+			if err := os.WriteFile(target, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, marker); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "hard link", setup: func(t *testing.T, home, marker string) {
+			if err := os.WriteFile(marker, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(marker, filepath.Join(home, "marker-hardlink")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "fifo", setup: func(t *testing.T, _ string, marker string) {
+			if err := syscall.Mkfifo(marker, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request, executable := preparedRequest(t, materialize.ProviderClaude)
+			request.BoundPlan.Slots[0].RuntimeContract = managedruntimecontract.KagentClaudeV1
+			providerHome := request.BoundPlan.Slots[0].ProviderHome
+			marker := filepath.Join(providerHome, ".yourown-chat-managed-claude-home")
+			test.setup(t, providerHome, marker)
+			executor := &recordingExecutor{lookPath: executable, process: completedProcess(nil)}
+
+			err := Login(context.Background(), request, Dependencies{Executor: executor, LookupEnv: mapLookup(nil)})
+			if !errors.Is(err, ErrLoginFailed) || !strings.Contains(err.Error(), "marker") {
+				t.Fatalf("unsafe marker error = %v", err)
+			}
+			if _, err := os.Lstat(marker); err != nil {
+				t.Fatalf("unsafe marker was removed: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoginAcceptsExistingValidMarkerAndLegacyContractNeedsNone(t *testing.T) {
+	t.Run("existing kagent marker", func(t *testing.T) {
+		request, executable := preparedRequest(t, materialize.ProviderClaude)
+		request.BoundPlan.Slots[0].RuntimeContract = managedruntimecontract.KagentClaudeV1
+		providerHome := request.BoundPlan.Slots[0].ProviderHome
+		marker := filepath.Join(providerHome, ".yourown-chat-managed-claude-home")
+		if err := os.WriteFile(marker, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		executor := &recordingExecutor{lookPath: executable, process: completedProcess(nil)}
+		if err := Login(context.Background(), request, Dependencies{Executor: executor, LookupEnv: mapLookup(nil)}); err != nil {
+			t.Fatal(err)
+		}
+		assertResealedProviderHome(t, providerHome, filepath.Base(marker))
+	})
+
+	t.Run("legacy contract", func(t *testing.T) {
+		request, executable := preparedRequest(t, materialize.ProviderClaude)
+		providerHome := request.BoundPlan.Slots[0].ProviderHome
+		executor := &recordingExecutor{lookPath: executable, process: completedProcess(nil), onStart: func() {
+			if err := os.Chmod(providerHome, 0o755); err != nil {
+				t.Error(err)
+			}
+		}}
+		if err := Login(context.Background(), request, Dependencies{Executor: executor, LookupEnv: mapLookup(nil)}); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(providerHome)
+		if err != nil || info.Mode().Perm() != 0o700 {
+			t.Fatalf("legacy provider home was not resealed: %v, %v", info, err)
+		}
+		for _, marker := range []string{".yourown-chat-managed-codex-home", ".yourown-chat-managed-claude-home"} {
+			if _, err := os.Lstat(filepath.Join(providerHome, marker)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("legacy contract unexpectedly received marker %q: %v", marker, err)
+			}
+		}
+	})
+}
+
+func TestLoginRejectsInvalidProviderContractBeforeStarting(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		contract managedruntimecontract.Contract
+		want     string
+	}{
+		{name: "provider mismatch", contract: managedruntimecontract.KagentCodexV1, want: "do not match"},
+		{name: "unknown contract", contract: "future-cluster-contract", want: "unsupported"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request, executable := preparedRequest(t, materialize.ProviderClaude)
+			request.BoundPlan.Slots[0].RuntimeContract = test.contract
+			executor := &recordingExecutor{lookPath: executable, process: completedProcess(nil)}
+			err := Login(context.Background(), request, Dependencies{Executor: executor, LookupEnv: mapLookup(nil)})
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("invalid provider contract error = %v", err)
+			}
+			if len(executor.commands()) != 0 {
+				t.Fatal("invalid provider contract started a provider")
+			}
+		})
+	}
+}
+
+func TestLoginRejectsBusyRuntimeSlotBeforeStarting(t *testing.T) {
+	request, executable := preparedRequest(t, materialize.ProviderCodex)
+	slot := request.BoundPlan.Slots[0]
+	lock, err := managedslotlock.Acquire(slot.ID, slot.SlotDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(slot.SlotDirectory, "home"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(slot.SlotDirectory, "home"), 0o700) })
+	t.Cleanup(func() {
+		if err := lock.Release(); err != nil {
+			t.Error(err)
+		}
+	})
+	executor := &recordingExecutor{lookPath: executable, process: completedProcess(nil)}
+	err = Login(context.Background(), request, Dependencies{Executor: executor, LookupEnv: mapLookup(nil)})
+	if !errors.Is(err, managedslotlock.ErrBusy) {
+		t.Fatalf("busy runtime slot error = %v", err)
+	}
+	if len(executor.commands()) != 0 {
+		t.Fatal("busy runtime slot started a provider")
 	}
 }
 
@@ -280,10 +631,17 @@ func TestLoginDoesNotIncludeProviderOutputOrStartErrorInReturnedError(t *testing
 
 func TestLoginCancellationTerminatesAndKillsCompleteProcessGroup(t *testing.T) {
 	request, executable := preparedRequest(t, materialize.ProviderCodex)
+	request.BoundPlan.Slots[0].RuntimeContract = managedruntimecontract.KagentCodexV1
+	providerHome := request.BoundPlan.Slots[0].ProviderHome
 	process := newRecordingProcess(false, true)
 	executor := &recordingExecutor{lookPath: executable, process: process}
 	ctx, cancel := context.WithCancel(context.Background())
-	executor.onStart = cancel
+	executor.onStart = func() {
+		if err := os.Chmod(providerHome, 0o755); err != nil {
+			t.Error(err)
+		}
+		cancel()
+	}
 	err := Login(ctx, request, Dependencies{Executor: executor, LookupEnv: mapLookup(nil)})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancellation error = %v", err)
@@ -291,6 +649,60 @@ func TestLoginCancellationTerminatesAndKillsCompleteProcessGroup(t *testing.T) {
 	terminate, kill := process.calls()
 	if terminate != 1 || kill != 1 {
 		t.Fatalf("process-group calls = terminate %d kill %d", terminate, kill)
+	}
+	assertResealedProviderHome(t, providerHome, ".yourown-chat-managed-codex-home")
+}
+
+func TestLoginCancellationCleanupFailureSkipsReseal(t *testing.T) {
+	request, executable := preparedRequest(t, materialize.ProviderCodex)
+	request.BoundPlan.Slots[0].RuntimeContract = managedruntimecontract.KagentCodexV1
+	providerHome := request.BoundPlan.Slots[0].ProviderHome
+	process := newRecordingProcess(false, false)
+	process.terminateErr = errors.New("cannot terminate")
+	process.killErr = errors.New("cannot kill")
+	executor := &recordingExecutor{lookPath: executable, process: process}
+	ctx, cancel := context.WithCancel(context.Background())
+	executor.onStart = func() {
+		if err := os.Chmod(providerHome, 0o755); err != nil {
+			t.Error(err)
+		}
+		cancel()
+	}
+	err := Login(ctx, request, Dependencies{Executor: executor, LookupEnv: mapLookup(nil)})
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "process-group cleanup") {
+		t.Fatalf("cancellation cleanup error = %v", err)
+	}
+	info, statErr := os.Stat(providerHome)
+	if statErr != nil || info.Mode().Perm() != 0o755 {
+		t.Fatalf("provider home was resealed without process cleanup: %v, %v", info, statErr)
+	}
+	if _, markerErr := os.Lstat(filepath.Join(providerHome, ".yourown-chat-managed-codex-home")); !errors.Is(markerErr, os.ErrNotExist) {
+		t.Fatalf("unclean provider home received a marker: %v", markerErr)
+	}
+	assertSlotQuarantined(t, request)
+}
+
+func assertSlotQuarantined(t *testing.T, request Request) {
+	t.Helper()
+	slot := request.BoundPlan.Slots[0]
+	lock, err := managedslotlock.Acquire(slot.ID, slot.SlotDirectory)
+	if lock != nil {
+		_ = lock.Release()
+	}
+	if !errors.Is(err, managedslotlock.ErrQuarantined) {
+		t.Fatalf("slot after uncertain process cleanup = %v, want ErrQuarantined", err)
+	}
+}
+
+func assertResealedProviderHome(t *testing.T, providerHome, markerName string) {
+	t.Helper()
+	info, err := os.Stat(providerHome)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Fatalf("provider home was not resealed: %v, %v", info, err)
+	}
+	marker, err := os.Lstat(filepath.Join(providerHome, markerName))
+	if err != nil || marker.Mode()&os.ModeSymlink != 0 || !marker.Mode().IsRegular() || marker.Mode().Perm() != 0o600 || marker.Size() != 0 {
+		t.Fatalf("provider-home marker is unsafe: %v, %v", marker, err)
 	}
 }
 
@@ -321,6 +733,36 @@ func TestLoginWithOSExecutorPassesInteractiveStreamsWithoutShellCapture(t *testi
 	if stdout.String() != "stdout:login:owner-input" || stderr.String() != "stderr:--config" {
 		t.Fatalf("direct streams = stdout %q stderr %q", stdout.String(), stderr.String())
 	}
+}
+
+func TestLoginWithOSExecutorKillsSurvivingDescendantBeforeReseal(t *testing.T) {
+	request, executable := preparedRequest(t, materialize.ProviderClaude)
+	request.BoundPlan.Slots[0].RuntimeContract = managedruntimecontract.KagentClaudeV1
+	providerHome := request.BoundPlan.Slots[0].ProviderHome
+	script := `#!/bin/sh
+(
+  trap '' HUP TERM
+  : > descendant-started
+  while :; do
+    chmod 0755 "$CLAUDE_CONFIG_DIR"
+    sleep 0.01
+  done
+) >/dev/null 2>&1 &
+while [ ! -f descendant-started ]; do sleep 0.01; done
+exit 0
+`
+	if err := os.WriteFile(executable, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := Login(context.Background(), request, Dependencies{Executor: runner.NewOSExecutor(), LookupEnv: mapLookup(nil)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(request.BoundPlan.Slots[0].SlotDirectory, "home", "descendant-started")); err != nil {
+		t.Fatalf("provider descendant did not start: %v", err)
+	}
+	assertResealedProviderHome(t, providerHome, ".yourown-chat-managed-claude-home")
+	time.Sleep(100 * time.Millisecond)
+	assertResealedProviderHome(t, providerHome, ".yourown-chat-managed-claude-home")
 }
 
 func preparedRequest(t *testing.T, provider materialize.Provider) (Request, string) {
@@ -416,8 +858,12 @@ type recordingProcess struct {
 	once             sync.Once
 	mu               sync.Mutex
 	err              error
+	terminateErr     error
+	killErr          error
+	waitGroupErr     error
 	terminateCalls   int
 	killCalls        int
+	waitGroupCalls   int
 	closeOnTerminate bool
 	closeOnKill      bool
 }
@@ -441,7 +887,11 @@ func (process *recordingProcess) Terminate() error {
 	process.mu.Lock()
 	process.terminateCalls++
 	closeProcess := process.closeOnTerminate
+	err := process.terminateErr
 	process.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	if closeProcess {
 		process.once.Do(func() { close(process.done) })
 	}
@@ -451,11 +901,21 @@ func (process *recordingProcess) Kill() error {
 	process.mu.Lock()
 	process.killCalls++
 	closeProcess := process.closeOnKill
+	err := process.killErr
 	process.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	if closeProcess {
 		process.once.Do(func() { close(process.done) })
 	}
 	return nil
+}
+func (process *recordingProcess) WaitForProcessGroupExit(time.Duration) error {
+	process.mu.Lock()
+	defer process.mu.Unlock()
+	process.waitGroupCalls++
+	return process.waitGroupErr
 }
 func (process *recordingProcess) calls() (int, int) {
 	process.mu.Lock()

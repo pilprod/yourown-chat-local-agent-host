@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedherder"
+	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedruntimecontract"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/managedtransport"
 	"github.com/pilprod/yourown-chat-local-agent-host/internal/materialize"
 )
@@ -46,9 +47,9 @@ func (launcher *sequenceLauncher) Start(context.Context, managedherder.Activatio
 	return instance, nil
 }
 
-func TestSlotControllerDialsExactAuthenticatedRuntimeAndPreservesCloseWrite(t *testing.T) {
-	token := strings.Repeat("a", 64)
-	raw, wrapped := newAuthenticatedTestListener(t, token)
+func TestSlotControllerDialsExactRuntimeWithTransportTokenAndPreservesCloseWrite(t *testing.T) {
+	launchTokens := nativeLaunchTokens{readiness: strings.Repeat("a", 64), transport: strings.Repeat("b", 64)}
+	raw, wrapped := newAuthenticatedTestListener(t, launchTokens.transport)
 	serverResult := make(chan string, 1)
 	go func() {
 		connection, err := wrapped.Accept()
@@ -73,7 +74,7 @@ func TestSlotControllerDialsExactAuthenticatedRuntimeAndPreservesCloseWrite(t *t
 	activation := captureActivation(t, materialize.ProviderCodex, testActorUID, testImage, validConfigJSON(materialize.ProviderCodex), 0, 0)
 	instance := &testRoutedRuntime{route: runtimeRoute{
 		slotID: config.SlotID, generation: config.Generation, activation: activation.Digest(),
-		endpoint: "http://" + raw.Addr().String() + readinessPath, token: token,
+		endpoint: "http://" + raw.Addr().String() + readinessPath, transportToken: launchTokens.transport,
 	}}
 	controller := newTestControllerWithLauncher(t, config, &fixedLauncher{instance: instance})
 	if err := controller.Start(t.Context(), activation); err != nil {
@@ -104,12 +105,102 @@ func TestSlotControllerDialsExactAuthenticatedRuntimeAndPreservesCloseWrite(t *t
 	}
 }
 
+func TestSlotControllerKagentRouteRequiresV2ServerProofBeforeActorBytes(t *testing.T) {
+	transportToken := strings.Repeat("b", 64)
+	raw, wrapped := newMutuallyAuthenticatedTestListener(t, transportToken)
+	serverResult := make(chan string, 1)
+	go func() {
+		connection, err := wrapped.Accept()
+		if err != nil {
+			serverResult <- "accept failed"
+			return
+		}
+		defer connection.Close()
+		request, err := io.ReadAll(connection)
+		if err != nil {
+			serverResult <- "read failed"
+			return
+		}
+		if _, err := connection.Write([]byte("pong")); err != nil {
+			serverResult <- "write failed"
+			return
+		}
+		serverResult <- string(request)
+	}()
+
+	config := kagentNativeConfigForTest(t)
+	activation := captureActivationWithContract(
+		t, materialize.ProviderCodex, managedruntimecontract.KagentCodexV1,
+		testActorUID, testImage, validKagentCodexConfigJSON(), 0, 0,
+	)
+	instance := &testRoutedRuntime{route: runtimeRoute{
+		slotID: config.SlotID, generation: config.Generation, activation: activation.Digest(),
+		endpoint: "http://" + raw.Addr().String() + readinessPath, transportToken: transportToken,
+		protocol: managedtransport.ProtocolV2,
+	}}
+	controller := newTestControllerWithLauncher(t, config, &fixedLauncher{instance: instance})
+	if err := controller.Start(t.Context(), activation); err != nil {
+		t.Fatal(err)
+	}
+	connection, err := controller.DialActorRuntime(t.Context(), config.SlotID)
+	if err != nil {
+		t.Fatalf("DialActorRuntime() = %v", err)
+	}
+	tcp, ok := connection.(*net.TCPConn)
+	if !ok {
+		_ = connection.Close()
+		t.Fatalf("DialActorRuntime() connection type = %T, want *net.TCPConn", connection)
+	}
+	if _, err := tcp.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tcp.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite() = %v", err)
+	}
+	response, err := io.ReadAll(tcp)
+	_ = tcp.Close()
+	if err != nil || string(response) != "pong" {
+		t.Fatalf("runtime response = %q, %v", response, err)
+	}
+	if request := <-serverResult; request != "ping" {
+		t.Fatalf("runtime application bytes = %q, want ping", request)
+	}
+}
+
+func TestSlotControllerKagentRouteRejectsLegacyProtocolBeforeDial(t *testing.T) {
+	config := kagentNativeConfigForTest(t)
+	activation := captureActivationWithContract(
+		t, materialize.ProviderCodex, managedruntimecontract.KagentCodexV1,
+		testActorUID, testImage, validKagentCodexConfigJSON(), 0, 0,
+	)
+	instance := &testRoutedRuntime{route: runtimeRoute{
+		slotID: config.SlotID, generation: config.Generation, activation: activation.Digest(),
+		endpoint:       "http://127.0.0.1:18081" + readinessPath,
+		transportToken: strings.Repeat("b", 64), protocol: managedtransport.ProtocolV1,
+	}}
+	controller := newTestControllerWithLauncher(t, config, &fixedLauncher{instance: instance})
+	if err := controller.Start(t.Context(), activation); err != nil {
+		t.Fatal(err)
+	}
+	var dials atomic.Int32
+	controller.dialContext = func(context.Context, string, string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, errors.New("must not dial")
+	}
+	if connection, err := controller.DialActorRuntime(t.Context(), config.SlotID); connection != nil || !errors.Is(err, ErrActorRuntimeUnavailable) {
+		t.Fatalf("DialActorRuntime(v1 kagent route) = %v, %v", connection, err)
+	}
+	if dials.Load() != 0 {
+		t.Fatalf("invalid kagent protocol performed %d dials", dials.Load())
+	}
+}
+
 func TestSlotControllerDialFailsClosedWithoutNetworkForInactiveLifecycleStates(t *testing.T) {
 	config := nativeConfigForTest(t)
 	activation := captureActivation(t, materialize.ProviderCodex, testActorUID, testImage, validConfigJSON(materialize.ProviderCodex), 0, 0)
 	instance := &testRoutedRuntime{route: runtimeRoute{
 		slotID: config.SlotID, generation: config.Generation, activation: activation.Digest(),
-		endpoint: "http://127.0.0.1:8081" + readinessPath, token: strings.Repeat("a", 64),
+		endpoint: "http://127.0.0.1:8081" + readinessPath, transportToken: strings.Repeat("a", 64),
 	}}
 	controller := newTestControllerWithLauncher(t, config, &fixedLauncher{instance: instance})
 	var dials atomic.Int32
@@ -171,11 +262,11 @@ func TestSlotControllerDialDoesNotReconnectAcrossReplacement(t *testing.T) {
 	secondActivation := captureActivation(t, materialize.ProviderCodex, "33333333-3333-4333-8333-333333333333", testImage, validConfigJSON(materialize.ProviderCodex), 0, 0)
 	first := &testRoutedRuntime{route: runtimeRoute{
 		slotID: config.SlotID, generation: config.Generation, activation: firstActivation.Digest(),
-		endpoint: "http://" + oldRaw.Addr().String() + readinessPath, token: oldToken,
+		endpoint: "http://" + oldRaw.Addr().String() + readinessPath, transportToken: oldToken,
 	}}
 	second := &testRoutedRuntime{route: runtimeRoute{
 		slotID: config.SlotID, generation: config.Generation, activation: secondActivation.Digest(),
-		endpoint: "http://127.0.0.1:65534" + readinessPath, token: strings.Repeat("b", 64),
+		endpoint: "http://127.0.0.1:65534" + readinessPath, transportToken: strings.Repeat("b", 64),
 	}}
 	controller := newTestControllerWithLauncher(t, config, &sequenceLauncher{instances: []runtimeInstance{first, second}})
 	if err := controller.Start(t.Context(), firstActivation); err != nil {
@@ -235,6 +326,21 @@ func newAuthenticatedTestListener(t *testing.T, token string) (net.Listener, net
 		t.Fatal(err)
 	}
 	wrapped, err := managedtransport.WrapListener(raw, token)
+	if err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = wrapped.Close() })
+	return raw, wrapped
+}
+
+func newMutuallyAuthenticatedTestListener(t *testing.T, token string) (net.Listener, net.Listener) {
+	t.Helper()
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped, err := managedtransport.WrapListenerV2(raw, token)
 	if err != nil {
 		_ = raw.Close()
 		t.Fatal(err)

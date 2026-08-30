@@ -19,8 +19,8 @@ func TestBrokerTransportConfigUsesSystemRootsAndEndpointIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewBrokerTransportConfig() error = %v", err)
 	}
-	if transport.Target() != "broker.example.com:443" {
-		t.Fatalf("target = %q", transport.Target())
+	if transport.Target() != "broker.example.com:443" || transport.Authority() != "broker.example.com" {
+		t.Fatalf("target = %q authority = %q", transport.Target(), transport.Authority())
 	}
 	tlsConfig, err := transport.TLSConfig()
 	if err != nil {
@@ -45,8 +45,8 @@ func TestBrokerTransportConfigUsesInlineCAAndExplicitServerName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if transport.Target() != "10.20.30.40:8443" {
-		t.Fatalf("target = %q", transport.Target())
+	if transport.Target() != "10.20.30.40:8443" || transport.Authority() != "broker.private.example.com" {
+		t.Fatalf("target = %q authority = %q", transport.Target(), transport.Authority())
 	}
 	first, err := transport.TLSConfig()
 	if err != nil {
@@ -81,7 +81,7 @@ func TestBrokerTransportConfigRejectsInvalidValuesAndRedactsFormatting(t *testin
 		t.Fatal(err)
 	}
 	for _, output := range []string{fmt.Sprintf("%v", transport), fmt.Sprintf("%+v", transport), fmt.Sprintf("%#v", transport)} {
-		if strings.Contains(output, "hidden.example.com") || strings.Contains(output, transport.Target()) {
+		if strings.Contains(output, "hidden.example.com") || strings.Contains(output, transport.Target()) || strings.Contains(output, transport.Authority()) {
 			t.Fatalf("formatted transport exposes endpoint: %q", output)
 		}
 	}

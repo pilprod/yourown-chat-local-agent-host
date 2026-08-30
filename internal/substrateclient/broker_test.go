@@ -133,6 +133,33 @@ func TestAuthBrokerMintSession(t *testing.T) {
 	}
 }
 
+func TestAuthBrokerMintSessionClassifiesOnlyTransientStatuses(t *testing.T) {
+	credential := mustCredential(t, testRefreshCredential)
+	defer credential.Destroy()
+	for _, test := range []struct {
+		name      string
+		code      codes.Code
+		transient bool
+	}{
+		{name: "unavailable", code: codes.Unavailable, transient: true},
+		{name: "resource exhausted", code: codes.ResourceExhausted, transient: true},
+		{name: "unauthenticated", code: codes.Unauthenticated, transient: false},
+		{name: "permission denied", code: codes.PermissionDenied, transient: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			rpc := &recordingAuthRPC{mintErr: status.Error(test.code, "peer detail "+testSessionCredential)}
+			broker := &AuthBroker{rpc: rpc}
+			_, err := broker.MintSession(context.Background(), testRegistration, &credential)
+			if errors.Is(err, ErrBrokerTransient) != test.transient {
+				t.Fatalf("MintSession() error = %v, transient=%v", err, errors.Is(err, ErrBrokerTransient))
+			}
+			if strings.Contains(err.Error(), "peer detail") || strings.Contains(err.Error(), testSessionCredential) {
+				t.Fatalf("MintSession() error leaked peer detail: %v", err)
+			}
+		})
+	}
+}
+
 func TestProjectSlotPolicyRejectsNoncanonicalProfiles(t *testing.T) {
 	policy := testSlotPolicy()
 	policy.Profiles = append(policy.Profiles, &externalproviderpb.SlotProfile{ProfileId: "default", MaxSlots: 1})

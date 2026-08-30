@@ -117,8 +117,8 @@ func connectManaged(ctx context.Context, profile managed.ClusterProfile, stateRo
 	}()
 	executor := runner.NewOSExecutor()
 	probe := managedruntime.NewLoopbackHTTPProbe()
-	factory, err := managedbinding.NewFactory(plan, binder, func(config managedruntime.Config) (managedbinding.RuntimeController, error) {
-		return managedruntime.NewSlotController(config, executor, probe)
+	factory, err := managedbinding.NewFactory(plan, binder, func(config managedruntime.Config, egress substrateclient.ActorEgressDialer) (managedbinding.RuntimeController, error) {
+		return managedruntime.NewSlotControllerWithActorEgress(config, executor, probe, egress)
 	})
 	if err != nil {
 		return err

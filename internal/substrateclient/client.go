@@ -31,6 +31,7 @@ func NewClient(profile managed.ClusterProfile) (*Client, error) {
 	connection, err := grpc.NewClient(
 		transport.Target(),
 		grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)),
+		grpc.WithAuthority(transport.Authority()),
 		grpc.WithDisableRetry(),
 	)
 	if err != nil {
