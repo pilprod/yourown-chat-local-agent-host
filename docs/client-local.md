@@ -857,15 +857,19 @@ not accept credentials through argv or environment variables, and never
 deletes the source file implicitly. `client-local managed enroll` is the only
 CLI path that consumes that value and passes it to the real Substrate Broker.
 
-Native and container publication are independently blocked while `go.mod`
-contains `github.com/agent-substrate/substrate v0.0.0`. Every CI, Cloud Build,
-Dockerfile, container-release, and native-release rail disables workspace mode,
-rejects local replacements, and requires dependency resolution from the public
-Go proxy with checksum-database verification and exact committed `go.sum`
-entries before any build or publication. The only replacement path accepted by
-the gate is the exact public `github.com/pilprod/substrate` module; a direct
-immutable canonical `github.com/agent-substrate/substrate` release is also
-valid. Personal forks are rejected.
+Native and container publication preserve the canonical
+`github.com/agent-substrate/substrate v0.0.0` requirement and select the exact
+public replacement `github.com/pilprod/substrate v0.0.22`. That tag must be
+public and resolve to source `e9ed68e587b56df2aa2a7f0267a744598c4d48b4`.
+Every CI, Cloud Build, Dockerfile, container-release, and native-release rail
+disables workspace mode, rejects local replacements, and requires dependency
+resolution from the public Go proxy with checksum-database verification and
+exact committed `go.sum` entries before any build or publication. If the tag,
+public-proxy resolution, or committed checksums drift, those rails fail closed.
+The only replacement path
+accepted by the gate is the exact public `github.com/pilprod/substrate` module;
+a direct immutable canonical `github.com/agent-substrate/substrate` release is
+also valid. Personal forks are rejected.
 An external development `go.work` can validate integration code locally, but it
 cannot satisfy this release gate and must never be presented as standalone or
 release verification.

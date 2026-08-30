@@ -58,12 +58,14 @@ go build -o "${PWD}/bin/agent-hostctl" ./cmd/agent-hostctl
 go build -o "${PWD}/bin/client-local" ./cmd/client-local
 ```
 
-The managed `client-local` binary and the complete test suite currently require
-the in-development ExternalSlot Substrate module. `go.mod` intentionally keeps
-the non-release placeholder `github.com/agent-substrate/substrate v0.0.0` until
-a real public immutable version exists. A developer may use an external
-`go.work` for local integration, but a workspace-backed build is not release
-evidence and every publication path runs with `GOWORK=off`.
+The managed `client-local` binary and the complete test suite require the
+ExternalSlot Substrate module. `go.mod` preserves the canonical non-release
+requirement `github.com/agent-substrate/substrate v0.0.0` and selects the exact
+public fork release `github.com/pilprod/substrate v0.0.22`. The public tag
+resolves to Substrate source `e9ed68e587b56df2aa2a7f0267a744598c4d48b4`,
+and its module and `go.mod` checksums are committed. A developer may use an
+external `go.work` for local integration, but every publication path runs with
+`GOWORK=off`.
 
 `client-local` makes the control-authority choice explicit:
 
@@ -378,7 +380,7 @@ to a dedicated Git worktree, and uses a token even for local requests:
 git clone https://github.com/pilprod/yourown-chat-local-agent-host.git
 cd yourown-chat-local-agent-host
 
-# Available after go.mod contains the real public immutable Substrate pin.
+# Available after the v0.0.22 Substrate tag is public and go.sum is refreshed.
 go test ./...
 
 export AGENT_HOST_WORKSPACE=/absolute/path/to/dedicated/worktree
@@ -624,7 +626,9 @@ valid. Personal forks are never a fallback. Dependency download is then forced
 through `proxy.golang.org` with `sum.golang.org` verification and `-mod=readonly`,
 and the exact module and `go.mod` checksums must already be committed in
 `go.sum`; therefore a syntactically plausible but nonexistent pin cannot publish
-anything. The current source is intentionally blocked at this gate.
+anything. The selected `github.com/pilprod/substrate v0.0.22` tag resolves to
+source `e9ed68e587b56df2aa2a7f0267a744598c4d48b4`, and the exact public-proxy
+checksums are committed in `go.sum`.
 
 The GitHub `Container` workflow enforces the same boundary independently.
 After the dependency gate passes, branch, pull-request, and manual runs are
@@ -640,10 +644,9 @@ fail closed instead of risking an overwrite.
 The separate `Native release` workflow builds `local-agent-host`,
 `agent-hostctl`, and `client-local` archives for Linux and macOS on amd64 and
 arm64. Those archives contain no provider CLI or credential, so they do not use
-the Claude image publication gate. The workflow runs with `GOWORK=off`; it
-therefore remains fail-closed until the ExternalSlot Substrate dependency is
-available through an immutable public module version instead of the current
-local development workspace. Native tags have the same annotated-tag,
+the Claude image publication gate. The workflow runs with `GOWORK=off` and
+verifies `github.com/pilprod/substrate v0.0.22` from the public Go proxy against
+the exact committed checksums. Native tags have the same annotated-tag,
 tag-to-commit, and default-branch ancestry requirements. Release artifacts are
 checksum-verified after the job boundary, and an existing release or an
 indeterminate GitHub API result blocks publication.
@@ -664,15 +667,15 @@ cluster.
 
 ## Development
 
-The commands below are the release-equivalent checks and deliberately fail in
-a standalone checkout while the public Substrate pin is absent. Local
-workspace-backed tests remain useful during integration, but must be reported
-as development-only. The structural gate itself can always be tested without
-fetching Substrate:
+The commands below are the release-equivalent checks. They resolve the exact
+`github.com/pilprod/substrate v0.0.22` release from the public Go proxy and
+verify its committed checksums without relying on a local workspace. The
+structural gate itself can also be tested without fetching Substrate:
 
 ```bash
 GOWORK=off GOFLAGS=-mod=readonly go test ./scripts
-./scripts/verify-public-substrate-pin.sh  # currently expected to fail closed
+./scripts/verify-public-substrate-pin.sh
+./scripts/verify-public-substrate-pin.sh --resolve-public
 ```
 
 ```bash
