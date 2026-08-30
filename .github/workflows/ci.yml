@@ -18,6 +18,14 @@ jobs:
     name: Test, vet, and vulnerability scan
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      GOFLAGS: -mod=readonly
+      GOWORK: "off"
+      GOPROXY: https://proxy.golang.org
+      GOSUMDB: sum.golang.org
+      GOPRIVATE: ""
+      GONOPROXY: ""
+      GONOSUMDB: ""
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -27,6 +35,12 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+
+      - name: Test the public Substrate dependency gate
+        run: go test ./scripts
+
+      - name: Require an immutable public Substrate dependency
+        run: ./scripts/verify-public-substrate-pin.sh --resolve-public
 
       - name: Download dependencies
         run: go mod download
