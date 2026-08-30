@@ -12,9 +12,20 @@ ARG TARGETARCH
 
 WORKDIR /src
 
+ENV GOFLAGS=-mod=readonly \
+    GOWORK=off \
+    GOPROXY=https://proxy.golang.org \
+    GOSUMDB=sum.golang.org \
+    GOPRIVATE="" \
+    GONOPROXY="" \
+    GONOSUMDB=""
+
 COPY go.mod go.sum ./
+COPY scripts/verify-public-substrate-pin.sh scripts/verify_public_substrate_pin.go ./scripts/
 RUN --mount=type=cache,target=/go/pkg/mod \
-    go mod download && go mod verify
+    ./scripts/verify-public-substrate-pin.sh --resolve-public \
+    && go mod download \
+    && go mod verify
 
 COPY cmd ./cmd
 COPY internal ./internal

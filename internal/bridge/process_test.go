@@ -70,10 +70,7 @@ func TestRunProcessPreservesEnvironmentByDefault(t *testing.T) {
 func TestRunProcessNeverExposesAgentHostSecrets(t *testing.T) {
 	directory := t.TempDir()
 	script := filepath.Join(directory, "inspect-environment")
-	source := "#!/bin/sh\n" +
-		"if [ -n \"${AGENT_HOST_BEARER_TOKEN+x}\" ] || [ -n \"${AGENT_HOST_BEARER_TOKEN_FILE+x}\" ] || " +
-		"[ -n \"${BRIDGE_BEARER_TOKEN+x}\" ] || [ -n \"${BRIDGE_BEARER_TOKEN_FILE+x}\" ]; then exit 9; fi\n" +
-		"printf clean\n"
+	source := "#!/bin/sh\nenv\n"
 	if err := os.WriteFile(script, []byte(source), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +81,10 @@ func TestRunProcessNeverExposesAgentHostSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runProcess error = %v", err)
 	}
-	if got := string(result.Stdout); got != "clean" {
-		t.Fatalf("stdout = %q", got)
+	environment := string(result.Stdout)
+	for _, name := range hostSecretEnvironment {
+		if strings.Contains(environment, name+"=") {
+			t.Fatalf("provider environment contains %s", name)
+		}
 	}
 }

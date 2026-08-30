@@ -59,6 +59,40 @@ disclosure timeline with the reporter.
   and terminal invocation results and must remain owner-readable only.
 - Give every scaled slot a separate workspace, host-state volume, Codex home,
   Claude home, public URL, and token. Do not use stateless round-robin routing.
+- Keep a `client-local managed` owner config owner-only. Its v3 shape advertises
+  runtime capacity, local launcher policy, slot count, isolated roots, and an
+  opaque server-issued slot-profile ID. It cannot define sandbox, labels, or
+  compute capacity and intentionally cannot carry runner profiles, agent
+  instructions, skills, MCP or memory bindings, credentials, environment
+  variables, endpoints, or commands. v2 and earlier fail closed. `managed
+  doctor` reads and plans only: it does not
+  receive cluster desired state, materialize slots, validate provider login,
+  launch a runtime, enroll a node, or contact a cluster.
+- Run `client-local managed prepare` only as an explicit device-owner action.
+  It binds the owner config and runtime policy before creating owner-private
+  slot, workspace, and provider-home directories. It does not accept cluster
+  paths or inspect provider-home contents. Symlinks, foreign ownership, and
+  unsafe existing modes fail closed; the command never chmods, replaces, or
+  deletes an unsafe path. A failure can leave only the safe directories already
+  created, which may be revalidated by a later explicit retry.
+- Run `client-local managed provider login` only as an interactive device-owner
+  action after `prepare`. It rebinds both owner documents, selects one exact
+  native slot, fixes the provider executable and home, and inherits only direct
+  terminal streams plus a minimal allowlisted environment. The command has no
+  cluster profile or Broker path, and `connect` never invokes it. Managed Codex
+  login and turns force file credential storage below the per-slot `CODEX_HOME`;
+  keep `auth.json` mode `0600` and treat it like a password. Never inspect,
+  copy, log, or persist provider credential contents. On macOS, Claude OAuth
+  remains in the current OS user's Keychain and is therefore shared across that
+  user's managed Claude slots despite separate `CLAUDE_CONFIG_DIR` paths.
+- Build managed Broker TLS only from the validated ClusterProfile. The derived
+  transport has no insecure/skip-verification path, uses TLS 1.2 or newer, and
+  must not be formatted or serialized to reveal its endpoint, SNI, or CA
+  material.
+- Keep managed registration state v3 owner-only. It atomically binds the
+  trusted cluster profile revision and server-issued slot-policy projection to
+  the refresh credential; v2 and earlier fail closed. A session policy that
+  differs from enrollment must be rejected before Connect.
 - Pin public client deployments with `AGENT_HOST_IMAGE_REF` set to an immutable
   image digest; moving tags are suitable only for explicit test upgrades.
 - Keep the host, Go toolchain, local clients, tunnel software, and operating

@@ -15,10 +15,11 @@ import (
 )
 
 type claudeAdapter struct {
-	binary         string
-	workspace      string
-	permissionMode string
-	catalog        executionCatalog
+	binary            string
+	workspace         string
+	permissionMode    string
+	systemInstruction string
+	catalog           executionCatalog
 }
 
 const (
@@ -45,7 +46,12 @@ func (a *claudeAdapter) Run(ctx context.Context, previousSessionID, prompt strin
 	if sessionID == "" {
 		sessionID = newUUID()
 	}
-	args := a.args(sessionID, resume, options)
+	instructionFile, cleanupInstruction, err := materializeClaudeSystemInstruction(a.systemInstruction)
+	if err != nil {
+		return "", sessionID, err
+	}
+	defer cleanupInstruction()
+	args := a.args(sessionID, resume, options, instructionFile)
 	result, err := runProcessWithUnsetEnv(ctx, a.binary, args, a.workspace, prompt, claudeUnsetEnvironment(options))
 	if err != nil {
 		return "", sessionID, err
@@ -76,8 +82,11 @@ func (a *claudeAdapter) Run(ctx context.Context, previousSessionID, prompt strin
 	return strings.TrimSpace(response.Result), sessionID, nil
 }
 
-func (a *claudeAdapter) args(sessionID string, resume bool, options executionOptions) []string {
+func (a *claudeAdapter) args(sessionID string, resume bool, options executionOptions, instructionFile string) []string {
 	args := []string{"-p", "--output-format", "json", "--permission-mode", a.permissionMode, "--no-chrome"}
+	if instructionFile != "" {
+		args = append(args, "--append-system-prompt-file", instructionFile)
+	}
 	if options.Model != "" {
 		args = append(args, "--model", options.Model)
 	}
@@ -94,6 +103,34 @@ func (a *claudeAdapter) args(sessionID string, resume bool, options executionOpt
 		return append(args, "--resume", sessionID)
 	}
 	return append(args, "--session-id", sessionID)
+}
+
+func materializeClaudeSystemInstruction(instruction string) (string, func(), error) {
+	cleanup := func() {}
+	if strings.TrimSpace(instruction) == "" {
+		return "", cleanup, nil
+	}
+	file, err := os.CreateTemp("", "yourown-chat-claude-system-*.txt")
+	if err != nil {
+		return "", cleanup, fmt.Errorf("create managed Claude system instruction: %w", err)
+	}
+	path := file.Name()
+	cleanup = func() { _ = os.Remove(path) }
+	if err := file.Chmod(0o600); err != nil {
+		_ = file.Close()
+		cleanup()
+		return "", func() {}, fmt.Errorf("protect managed Claude system instruction: %w", err)
+	}
+	if _, err := file.WriteString(instruction); err != nil {
+		_ = file.Close()
+		cleanup()
+		return "", func() {}, fmt.Errorf("write managed Claude system instruction: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		cleanup()
+		return "", func() {}, fmt.Errorf("close managed Claude system instruction: %w", err)
+	}
+	return path, cleanup, nil
 }
 
 func claudeUnsetEnvironment(options executionOptions) []string {
